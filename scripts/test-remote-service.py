@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import select
 import socket
 import socketserver
 import stat
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -697,26 +699,16 @@ def direct_up_lock_contract(fixture: Fixture, operator_secret: str) -> None:
 
 def concurrency_contract(fixture: Fixture, operator_secret: str) -> None:
     guard = threading.Lock()
-    active_by_instance: dict[str, int] = {"phone-a": 0, "phone-b": 0}
-    max_by_instance: dict[str, int] = {"phone-a": 0, "phone-b": 0}
-    global_active = 0
-    global_max = 0
-    busy = 0
+    entered = {instance: threading.Event() for instance in ("phone-a", "phone-b")}
+    release = threading.Event()
+    timeout = 15
 
     def slow_call(runtime: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        nonlocal global_active, global_max
         instance = runtime.context.instance_name
         with guard:
-            active_by_instance[instance] += 1
-            max_by_instance[instance] = max(
-                max_by_instance[instance], active_by_instance[instance]
-            )
-            global_active += 1
-            global_max = max(global_max, global_active)
-        time.sleep(0.12)
-        with guard:
-            active_by_instance[instance] -= 1
-            global_active -= 1
+            require(not entered[instance].is_set(), "same-instance mutation overlapped")
+            entered[instance].set()
+        require(release.wait(3 * timeout), "worker did not receive the lock release signal")
         return {
             "content": [
                 {"type": "text", "text": json.dumps({"ok": True})}
@@ -732,39 +724,32 @@ def concurrency_contract(fixture: Fixture, operator_secret: str) -> None:
     require(grant is not None, "operator authentication")
 
     def invoke(instance: str) -> None:
-        nonlocal busy
+        app.dispatch(
+            grant,
+            mcp_request(
+                "tools/call",
+                name="xenoid_stop",
+                arguments={"instance": instance},
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        alpha = workers.submit(invoke, "phone-a")
         try:
-            app.dispatch(
-                grant,
-                mcp_request(
-                    "tools/call",
-                    name="xenoid_stop",
-                    arguments={"instance": instance},
-                ),
-            )
-        except ServiceError as exc:
-            require(exc.code == "instance_busy", "unexpected concurrency error")
-            with guard:
-                busy += 1
-
-    same = [threading.Thread(target=invoke, args=("phone-a",)) for _ in range(2)]
-    for thread in same:
-        thread.start()
-    for thread in same:
-        thread.join()
-    require(max_by_instance["phone-a"] == 1, "same-instance mutation overlapped")
-    require(busy == 1, "same-instance contention did not fail fast")
-
-    global_max = 0
-    parallel = [
-        threading.Thread(target=invoke, args=("phone-a",)),
-        threading.Thread(target=invoke, args=("phone-b",)),
-    ]
-    for thread in parallel:
-        thread.start()
-    for thread in parallel:
-        thread.join()
-    require(global_max >= 2, "different instances were globally serialized")
+            require(entered["phone-a"].wait(timeout), "lock holder did not enter")
+            try:
+                workers.submit(invoke, "phone-a").result(timeout)
+            except ServiceError as exc:
+                require(exc.code == "instance_busy", "unexpected concurrency error")
+            else:
+                raise AssertionError("same-instance contention did not fail fast")
+            beta = workers.submit(invoke, "phone-b")
+            require(entered["phone-b"].wait(timeout), "different instances were globally serialized")
+            require(not alpha.done() and not beta.done(), "different instances did not run concurrently")
+        finally:
+            release.set()
+        alpha.result(timeout)
+        beta.result(timeout)
     for instance in ("phone-a", "phone-b"):
         context = app._resolve_runtime(instance).context
         lock = context.state_root / "operation.lock"
@@ -774,19 +759,12 @@ def concurrency_contract(fixture: Fixture, operator_secret: str) -> None:
     beta_root = app._resolve_runtime("phone-b").context.state_root
     environment = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     holder_code = (
-        "import pathlib,sys,time; "
+        "import pathlib,sys; "
         "from xenoid.operation_lock import instance_operation_lock; "
-        "cm=instance_operation_lock(pathlib.Path(sys.argv[1])); cm.__enter__(); "
-        "print('locked', flush=True); time.sleep(0.5); cm.__exit__(None,None,None)"
+        "\nwith instance_operation_lock(pathlib.Path(sys.argv[1])):"
+        "\n print('locked', flush=True)"
+        "\n if sys.stdin.read(1) != 'x': raise SystemExit(1)"
     )
-    holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, str(alpha_root)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=environment,
-    )
-    require(holder.stdout is not None and holder.stdout.readline().strip() == "locked", "holder")
     contender_code = (
         "import pathlib,sys; from xenoid.config import InstanceError; "
         "from xenoid.operation_lock import instance_operation_lock; "
@@ -794,28 +772,41 @@ def concurrency_contract(fixture: Fixture, operator_secret: str) -> None:
         "\nexcept InstanceError as exc:\n raise SystemExit(0 if exc.code == 'instance_busy' else 2)"
         "\nraise SystemExit(1)"
     )
-    contender = subprocess.run(
-        [sys.executable, "-c", contender_code, str(alpha_root)],
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    require(contender.returncode == 0, "cross-process same-instance lock bypass")
     other_code = (
         "import pathlib,sys; from xenoid.operation_lock import instance_operation_lock; "
-        "cm=instance_operation_lock(pathlib.Path(sys.argv[1]), timeout_seconds=0); "
-        "cm.__enter__(); cm.__exit__(None,None,None)"
+        "\nwith instance_operation_lock(pathlib.Path(sys.argv[1]), timeout_seconds=0): pass"
     )
-    other = subprocess.run(
-        [sys.executable, "-c", other_code, str(beta_root)],
+
+    def run_contender(code: str, root: Path) -> int:
+        return subprocess.run(
+            [sys.executable, "-c", code, str(root)],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        ).returncode
+
+    with subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(alpha_root)],
         env=environment,
-        capture_output=True,
         text=True,
-        timeout=5,
-    )
-    require(other.returncode == 0, "different instance blocked across processes")
-    require(holder.wait(timeout=5) == 0, "lock holder failed")
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as holder:
+        try:
+            require(holder.stdout is not None, "lock holder stdout unavailable")
+            ready, _, _ = select.select([holder.stdout], [], [], timeout)
+            require(ready and holder.stdout.readline().strip() == "locked", "lock holder did not acquire")
+            require(run_contender(contender_code, alpha_root) == 0, "cross-process same-instance lock bypass")
+            require(run_contender(other_code, beta_root) == 0, "different instance blocked across processes")
+            holder.communicate(input="x", timeout=timeout)
+            require(holder.returncode == 0, "lock holder failed before release")
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.communicate()
+    require(run_contender(other_code, alpha_root) == 0, "same-instance lock remained held after release")
 
 
 class HTTPFixture:

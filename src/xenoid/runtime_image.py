@@ -43,6 +43,7 @@ _MODE_RE = re.compile(r"^0[0-7]{3}$")
 _BUILDX_VERSION_RE = re.compile(
     r"(?:^|\s)v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?(?:\s|$)"
 )
+_BUILDX_DOCKER_EXPORT_UNSUPPORTED = b"Docker exporter is not supported for the docker driver."
 _SAFE_REPOSITORY_COMPONENT_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 _MAX_RECORD_BYTES = 4 * 1024 * 1024
 _MAX_IMAGE_ARCHIVE_BYTES = 16 * 1024 * 1024 * 1024
@@ -1013,11 +1014,18 @@ class RuntimeImageBuilder:
                         str(context_path),
                     )
                 )
-                self._docker_checked(
-                    tuple(build_command),
-                    "runtime_image_build_failed",
+                build_result = self._run(
+                    self.docker_argv + tuple(build_command),
+                    env=self._command_env(),
                     cwd=work_root,
                 )
+                if build_result.returncode != 0:
+                    if any(
+                        line.strip().endswith(_BUILDX_DOCKER_EXPORT_UNSUPPORTED)
+                        for line in build_result.stderr.splitlines()
+                    ):
+                        raise RuntimeImageError("runtime_image_archive_exporter_unavailable")
+                    raise RuntimeImageError("runtime_image_build_failed")
                 self._validate_image_archive(archive_path)
                 self._verify_archive_payload(archive_path, context_path)
                 self._docker_checked(
