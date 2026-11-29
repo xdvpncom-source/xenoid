@@ -1138,7 +1138,7 @@ class FakeDocker:
         self.calls: list[tuple[str, ...]] = []
         self.context_calls = 0
         self.build_calls = 0
-        self.build_failure = False
+        self.build_failure: bytes | None = None
         self.move_base_after_build = False
         self.buildx_version = "v0.12.1"
         self.drift_artifacts_after_build: FakeArtifactBuilder | None = None
@@ -1285,7 +1285,7 @@ class FakeDocker:
                 require(self.lock is not None and self.lock.held(), "build occurred outside engine lock")
                 self.build_calls += 1
                 if self.build_failure:
-                    return subprocess.CompletedProcess(command, 17, b"", b"synthetic build failure")
+                    return subprocess.CompletedProcess(command, 17, b"", self.build_failure)
                 require("--platform=linux/arm64" in suffix, "build platform is not ARM64")
                 require("--provenance=false" in suffix and "--sbom=false" in suffix, "reproducibility controls missing")
                 require("--no-cache" in suffix, "deterministic build cache control missing")
@@ -1519,7 +1519,7 @@ def base_and_input_races_discard_build_and_clean_temporary_tags() -> None:
 def build_failure_preserves_publication_and_cleans_owned_state() -> None:
     configured = "team/runtime:operator"
     failing = FakeDocker()
-    failing.build_failure = True
+    failing.build_failure = b"synthetic build failure"
     with temporary_builder(docker=failing) as (root, builder, docker, _, _):
         unrelated = docker.image("sha256:" + "9" * 64, labels={})
         docker.images["team/runtime:prior"] = unrelated
@@ -1530,6 +1530,26 @@ def build_failure_preserves_publication_and_cleans_owned_state() -> None:
         cache = root / ".xenoid" / "cache" / "runtime-images"
         require(not list(cache.glob("build-*")), "failure leaked build context")
         require(not list(cache.glob("*.json")), "failure published a record")
+
+
+@contract_case("unavailableDockerArchiveExporterFailsBeforePublication")
+def unavailable_docker_archive_exporter_fails_before_publication() -> None:
+    failing = FakeDocker()
+    failing.build_failure = (
+        b"ERROR: failed to build: Docker exporter is not supported for the docker driver.\n"
+        b"Switch to a different driver, or turn on the containerd image store, and try again.\n"
+    )
+    with temporary_builder(docker=failing) as (root, builder, docker, _, _):
+        expect_code(
+            "runtime_image_archive_exporter_unavailable",
+            builder.ensure,
+            docker.base_reference,
+            "team/runtime:operator",
+        )
+        require(docker.build_calls == 1, "the archive exporter did not run")
+        require(not any("load" in command or "save" in command for command in docker.calls), "build fell back")
+        require(set(docker.images) == {docker.base_reference}, "failure left temporary or published images")
+        require(not list((root / ".xenoid/cache/runtime-images").iterdir()), "failure left build state")
 
 
 @contract_case("concurrentEnsureHasOnePublication")

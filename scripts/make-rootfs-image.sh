@@ -6,7 +6,7 @@
 # Usage: make-rootfs-image.sh IMAGE VOLUME ROOTFS_MB DATA_BYTES ACTION EXPECTED_UUID TRANSACTION [LEGACY_VOLUME] [BACKUP_IMAGE] [BACKUP_UUID] [GOOGLE_PROVIDER] [EXPECTED_ROOTFS_UUID]
 # ACTION is initialize, preserve, grow, or migrate. There is deliberately no
 # implicit "missing means mkfs" fallback.
-# Requires: docker, e2fsprogs (mkfs.ext4/blkid) on the Docker engine host.
+# Requires: docker, a Linux loop/ext4 mount, tar, and e2fsprogs on the engine host.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_IMAGE="${1:-xenoid/redroid:local}"
@@ -28,6 +28,7 @@ EXPECTED_ROOTFS_UUID="${12:--}"
 [[ "$BACKUP_IMAGE" == "-" || "$BACKUP_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid backup image" >&2; exit 2; }
 [[ "$BACKUP_UUID" == "-" || "$BACKUP_UUID" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "invalid backup UUID" >&2; exit 2; }
 [[ "$EXPECTED_ROOTFS_UUID" == "-" || "$EXPECTED_ROOTFS_UUID" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "invalid expected rootfs UUID" >&2; exit 2; }
+[[ "$VOLUME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "invalid volume" >&2; exit 2; }
 [[ "$GOOGLE_PROVIDER" == "none" || "$GOOGLE_PROVIDER" == "mindthegapps" || "$GOOGLE_PROVIDER" == "microg" ]] || { echo "invalid Google services provider" >&2; exit 2; }
 [[ "$DATA_SIZE_BYTES" =~ ^[0-9]+$ ]] && (( DATA_SIZE_BYTES == 128000000000 )) || {
   echo "data image size must be the canonical 128000000000 bytes" >&2
@@ -37,43 +38,53 @@ EXPECTED_ROOTFS_UUID="${12:--}"
   echo "rootfs capacity exceeds the 3 GiB limit" >&2
   exit 61
 }
-DOCKER=(docker)
-if [[ -n "${XENOID_DOCKER_CONTEXT:-}" ]]; then
-  DOCKER+=(--context "$XENOID_DOCKER_CONTEXT")
-fi
-
 ENGINE_SSH="${XENOID_ENGINE_SSH:-}"
 ENGINE_SSH_PORT="${XENOID_ENGINE_SSH_PORT:-}"
 SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 [[ -n "$ENGINE_SSH_PORT" ]] && SSH+=(-p "$ENGINE_SSH_PORT")
 
-is_darwin() { [[ "$(uname -s)" == "Darwin" ]]; }
+DOCKER=(docker)
+docker_context="${XENOID_DOCKER_CONTEXT:-${DOCKER_CONTEXT:-}}"
+COLIMA=()
+if [[ -z "$ENGINE_SSH" && "$(uname -s)" == Darwin ]]; then
+  [[ "${XENOID_RUNTIME_BACKEND:-colima-docker}" != linux-docker ]] || {
+    echo 'Linux Docker storage requires its engine-host transport' >&2; exit 2;
+  }
+  [[ -n "$docker_context" ]] || docker_context="$(docker context show)"
+  case "$docker_context" in
+    colima) profile=default ;;
+    colima-*) profile="${docker_context#colima-}" ;;
+    *) echo 'cannot resolve a Colima profile for the selected Docker context' >&2; exit 2 ;;
+  esac
+  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ && "${XENOID_COLIMA_PROFILE:-$profile}" == "$profile" ]] || {
+    echo 'Colima profile differs from the selected Docker context' >&2; exit 2;
+  }
+  COLIMA=(colima -p "$profile" ssh --)
+fi
+[[ -z "$docker_context" ]] || DOCKER+=(--context "$docker_context")
+
 host_sh() {
+  host_sh_stdin "$1" </dev/null
+}
+host_sh_stdin() {
   if [[ -n "$ENGINE_SSH" ]]; then
-    printf '%s\n' "$1" | "${SSH[@]}" "$ENGINE_SSH" sudo sh -s
-  elif is_darwin; then
-    colima ssh -- sudo sh -c "$1"
+    # SSH passes a command string to the remote shell. Quote it independently
+    # of the tar stream carried over the connection's stdin.
+    local script
+    script="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$1")"
+    "${SSH[@]}" "$ENGINE_SSH" "sudo -n sh -c $script"
+  elif [[ -n "${COLIMA[0]:-}" ]]; then
+    "${COLIMA[@]}" sudo -n sh -c "$1"
   else
-    sudo sh -c "$1"
+    sudo -n sh -c "$1"
   fi
 }
-host_extract() {
-  local container="$1" destination="$2"
-  host_sh "rm -rf '$destination'; mkdir -p '$destination'"
-  if [[ -n "$ENGINE_SSH" ]]; then
-    "${DOCKER[@]}" export "$container" |
-      "${SSH[@]}" "$ENGINE_SSH" "sudo tar -C '$destination' -xf -"
-  elif is_darwin; then
-    "${DOCKER[@]}" export "$container" |
-      colima ssh -- sudo tar -C "$destination" -xf -
-  else
-    "${DOCKER[@]}" export "$container" |
-      sudo tar -C "$destination" -xf -
-  fi
+safe_path() {
+  [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && "$1" != *"/../"* && "$1" != */.. ]]
 }
 
 VOL_PATH="$("${DOCKER[@]}" volume inspect "$VOLUME" --format '{{.Mountpoint}}')"
-[[ -n "$VOL_PATH" ]] || { echo "cannot resolve Docker volume $VOLUME" >&2; exit 1; }
+safe_path "$VOL_PATH" || { echo "cannot resolve safe Docker volume $VOLUME" >&2; exit 1; }
 
 digest="$("${DOCKER[@]}" image inspect "$SRC_IMAGE" --format '{{.Id}}')"
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "image $SRC_IMAGE has invalid immutable identity" >&2; exit 1; }
@@ -87,53 +98,90 @@ if [[ "$EXPECTED_ROOTFS_UUID" != "-" ]]; then
 fi
 cur="$(host_sh "cat '$VOL_PATH/xenoid-rootfs.img.source.sha256' 2>/dev/null" || true)"
 rootfs_uuid="$(host_sh "blkid -p -s UUID -o value -- '$VOL_PATH/xenoid-rootfs.img' 2>/dev/null | tr A-F a-f" || true)"
-if [[ "$cur" == "$ROOTFS_SOURCE_SHA256" && "$rootfs_uuid" == "$ROOTFS_PUBLISH_UUID" ]] && host_sh "set -eu; p='$VOL_PATH/xenoid-rootfs.img'; m='$VOL_PATH/xenoid-rootfs.img.source.sha256'; expected=$((SIZE_MB * 1024 * 1024)); test -f \"\$m\"; test ! -L \"\$m\"; test \"\$(stat -c %u -- \"\$m\")\" -eq 0; test -f \"\$p\"; test ! -L \"\$p\"; test -s \"\$p\"; test \"\$(blkid -p -s TYPE -o value -- \"\$p\" 2>/dev/null)\" = ext4; test \"\$(stat -c %s -- \"\$p\")\" -eq \"\$expected\"; set -- \$(tune2fs -l \"\$p\" 2>/dev/null | awk -F: '/Block count:/ {gsub(/[[:space:]]/,\"\",\$2); c=\$2} /Block size:/ {gsub(/[[:space:]]/,\"\",\$2); s=\$2} END {print c,s}'); test \"\$#\" -eq 2; test \$((\$1 * \$2)) -eq \"\$expected\"" >/dev/null 2>&1; then
+rootfs_current() {
+  host_sh "$(cat <<EOF
+set -eu
+image='$VOL_PATH/xenoid-rootfs.img'
+marker='$VOL_PATH/xenoid-rootfs.img.source.sha256'
+expected=$((SIZE_MB * 1024 * 1024))
+[ -f "\$marker" ] && [ ! -L "\$marker" ] && [ "\$(stat -c %u -- "\$marker")" -eq 0 ] || exit 1
+[ -f "\$image" ] && [ ! -L "\$image" ] && [ -s "\$image" ] || exit 1
+[ "\$(blkid -p -s TYPE -o value -- "\$image" 2>/dev/null)" = ext4 ]
+[ "\$(stat -c %s -- "\$image")" -eq "\$expected" ]
+set -- \$(tune2fs -l "\$image" 2>/dev/null | awk -F: '
+  /Block count:/ { gsub(/[[:space:]]/, "", \$2); blocks=\$2 }
+  /Block size:/ { gsub(/[[:space:]]/, "", \$2); size=\$2 }
+  END { print blocks, size }
+')
+[ "\$#" -eq 2 ] && [ "\$((\$1 * \$2))" -eq "\$expected" ]
+EOF
+)" >/dev/null 2>&1
+}
+if [[ "$cur" == "$ROOTFS_SOURCE_SHA256" && "$rootfs_uuid" == "$ROOTFS_PUBLISH_UUID" ]] && rootfs_current; then
   echo "rootfs image current ($ROOTFS_SOURCE_SHA256)"
 else
   echo "building rootfs image from immutable source ($ROOTFS_SOURCE_SHA256)"
   docker_root="$("${DOCKER[@]}" info --format '{{.DockerRootDir}}')"
-  [[ "$docker_root" =~ ^/[A-Za-z0-9._/-]+$ && "$docker_root" != *"/../"* ]] || {
+  safe_path "$docker_root" || {
     echo "Docker root directory is unsafe" >&2
     exit 1
   }
   scratch_root="$docker_root/xenoid-rootfs-work"
-  work_dir="$scratch_root/${VOLUME}-${STORAGE_TRANSACTION}"
-  host_sh "set -eu
+  work_dir="$(host_sh "$(cat <<EOF
+set -eu
 root='$scratch_root'
-if [ -e \"\$root\" ]; then
-  [ -d \"\$root\" ] && [ ! -L \"\$root\" ] && [ \"\$(stat -c %u -- \"\$root\")\" -eq 0 ]
+if [ -e "\$root" ]; then
+  [ -d "\$root" ] && [ ! -L "\$root" ] && [ "\$(stat -c %u -- "\$root")" -eq 0 ] || exit 1
 else
-  mkdir -m 0700 -- \"\$root\"
+  mkdir -m 0700 -- "\$root"
 fi
-chmod 0700 -- \"\$root\"
-rm -rf -- '$work_dir'
-mkdir -m 0700 -- '$work_dir'"
-  rootfs_new="$VOL_PATH/.xenoid-rootfs.img.$$"
-  cid="$("${DOCKER[@]}" create "$SRC_IMAGE")"
+chmod 0700 -- "\$root"
+mktemp -d -- '$scratch_root/${VOLUME}-${STORAGE_TRANSACTION}.XXXXXXXX'
+EOF
+)")"
+  [[ "$work_dir" == "$scratch_root/${VOLUME}-${STORAGE_TRANSACTION}."* && "${work_dir##*.}" =~ ^[A-Za-z0-9]{8}$ ]] && safe_path "$work_dir" || {
+    echo 'cannot resolve invocation-private rootfs mount directory' >&2; exit 1;
+  }
+  rootfs_new="$VOL_PATH/.xenoid-rootfs.img.${work_dir##*.}"
+  cid=""
   cleanup_rootfs_build() {
     if [[ -n "${cid:-}" ]]; then
       "${DOCKER[@]}" rm -f "$cid" >/dev/null 2>&1 || true
     fi
-    host_sh "rm -rf '$work_dir' '$rootfs_new'" >/dev/null 2>&1 || true
+    host_sh "if mountpoint -q -- '$work_dir'; then umount -- '$work_dir' || exit; fi; rmdir -- '$work_dir'; rm -f -- '$rootfs_new'" >/dev/null 2>&1 || true
   }
   trap cleanup_rootfs_build EXIT
-  host_extract "$cid" "$work_dir"
+  cid="$("${DOCKER[@]}" create --network none "$digest")"
+  mount_and_extract="$(cat <<EOF
+set -eu
+export E2FSPROGS_FAKE_TIME=0 SOURCE_DATE_EPOCH=0
+umask 077
+destination='$work_dir'
+[ ! -e '$rootfs_new' ] && [ ! -L '$rootfs_new' ]
+mkfs.ext4 -q -F -U '$ROOTFS_SOURCE_UUID' '$rootfs_new' ${SIZE_MB}M
+mount -t ext4 -o loop,nosuid,nodev,noexec,noatime,noinit_itable -- '$rootfs_new' "\$destination"
+trap 'cd /; umount -- "\$destination"' EXIT
+cd "\$destination"
+tar --extract --numeric-owner --same-permissions --file -
+rm -rf -- proc sys dev data mnt tmp run oldroot .dockerenv
+mkdir -m 0755 -- proc sys dev data mnt tmp oldroot
+mkdir -m 0755 -p -- xenoid
+rm -f -- system/xbin/su
+if [ '$GOOGLE_PROVIDER' = mindthegapps ]; then
+  rm -rf -- system/system_ext/priv-app/Provision
+  [ ! -e system/system_ext/priv-app/Provision ] ||
+    { echo 'failed to remove conflicting AOSP Provision package' >&2; exit 61; }
+fi
+cd /
+umount -- "\$destination"
+trap - EXIT
+EOF
+)"
+  "${DOCKER[@]}" export "$cid" | host_sh_stdin "$mount_and_extract"
   "${DOCKER[@]}" rm -f "$cid" >/dev/null 2>&1 || true
   cid=""
   host_sh "$(cat <<EOF
 set -e
-export E2FSPROGS_FAKE_TIME=0 SOURCE_DATE_EPOCH=0
-cd '$work_dir'
-rm -rf proc sys dev data mnt tmp run oldroot .dockerenv
-mkdir -p proc sys dev data mnt tmp oldroot xenoid
-# remove the setuid su binary: root lives exclusively in the token-gated rootd
-rm -f system/xbin/su
-if [ '$GOOGLE_PROVIDER' = mindthegapps ]; then
-  rm -rf system/system_ext/priv-app/Provision
-  [ ! -e system/system_ext/priv-app/Provision ] ||
-    { echo 'failed to remove conflicting AOSP Provision package' >&2; exit 61; }
-fi
-mkfs.ext4 -q -F -U '$ROOTFS_SOURCE_UUID' -d '$work_dir' '$rootfs_new' ${SIZE_MB}M
 rootfs_stats="\$(tune2fs -l '$rootfs_new' 2>/dev/null | awk -F: '
   /Block count:/ { gsub(/[[:space:]]/, "", \$2); blocks=\$2 }
   /Free blocks:/ { gsub(/[[:space:]]/, "", \$2); free=\$2 }
@@ -218,10 +266,10 @@ SOURCE_VOL_PATH=""
 if [[ "$DATA_ACTION" == "migrate" ]]; then
   [[ "$LEGACY_VOLUME" != "-" ]] || { echo "legacy volume required for migrate" >&2; exit 2; }
   SOURCE_VOL_PATH="$("${DOCKER[@]}" volume inspect "$LEGACY_VOLUME" --format '{{.Mountpoint}}')"
-  [[ -n "$SOURCE_VOL_PATH" ]] || { echo "cannot resolve legacy Docker volume" >&2; exit 1; }
+  safe_path "$SOURCE_VOL_PATH" || { echo "cannot resolve safe legacy Docker volume" >&2; exit 1; }
 fi
 
-data_info="$(host_sh "$(cat <<EOF
+IFS= read -r -d '' data_program <<EOF || true
 set -eu
 target='$DATA_PATH'
 tmp='$VOL_PATH/.xenoid-data.img.$STORAGE_TRANSACTION.new'
@@ -333,11 +381,20 @@ case "\$action" in
     fi
     if [ ! -e "\$tmp" ]; then
       backing_guard
+      (umask 077; set -C; : > "\$tmp") ||
+        { echo 'cannot exclusively create staged data image' >&2; exit 45; }
       truncate -s "\$data_size_bytes" "\$tmp"
-      if [ "\$expected_uuid" = - ]; then
-        mkfs.ext4 -q -F "\$tmp"
+      # A newly created sparse file reads as zero. Preserve those holes instead
+      # of allocating the journal and inode tables just to write zero bytes.
+      if mkfs.ext4 -n -q -F -E assume_storage_prezeroed=1 "\$tmp" >/dev/null 2>&1; then
+        set -- -E assume_storage_prezeroed=1
       else
-        mkfs.ext4 -q -F -U "\$(lower_uuid "\$expected_uuid")" "\$tmp"
+        set --
+      fi
+      if [ "\$expected_uuid" = - ]; then
+        mkfs.ext4 -q -F "\$@" "\$tmp"
+      else
+        mkfs.ext4 -q -F "\$@" -U "\$(lower_uuid "\$expected_uuid")" "\$tmp"
       fi ||
         { echo 'mkfs.ext4 failed, possibly due to backing storage exhaustion' >&2; exit 62; }
       sync -f "\$tmp"
@@ -404,7 +461,7 @@ case "\$action" in
     ;;
 esac
 EOF
-)" )"
+data_info="$(host_sh "$data_program")"
 printf '%s\n' "$ROOTFS_INFO"
 printf '%s\n' "$data_info"
 echo "OK rootfs=$VOL_PATH/xenoid-rootfs.img data=$DATA_PATH action=$DATA_ACTION"
