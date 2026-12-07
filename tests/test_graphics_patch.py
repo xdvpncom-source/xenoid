@@ -9,6 +9,7 @@ import shutil
 import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -97,6 +98,7 @@ class GraphicsPatchTests(unittest.TestCase):
 
     def test_disabled_requires_no_rootfs_or_state(self):
         self.descriptor.unlink()
+        shutil.rmtree(self.root / ".xenoid")
         self.assertFalse(graphics.selected(self.root))
         self.assertEqual(graphics.preflight(self.root), {"ok": True, "selected": False})
         self.assertEqual(self.verify(), {"ok": True, "selected": False, "state": "disabled", "changed": False})
@@ -104,6 +106,60 @@ class GraphicsPatchTests(unittest.TestCase):
     def test_new_device_defaults_enabled_without_creating_state(self):
         self.assertTrue(graphics.enabled(self.root, self.state))
         self.assertFalse(self.state.exists())
+
+    def test_bare_checkout_skips_graphics_engine_and_privileged_state_checks(self):
+        from xenoid.backend import RuntimeManager
+
+        shutil.rmtree(self.root / ".xenoid")
+        operator_state = self.directory / "operator-state"
+        (operator_state / "graphics-patch").mkdir(parents=True, mode=0o755)
+        manager = SimpleNamespace(context=SimpleNamespace(
+            project_root=self.root, state_root=operator_state))
+        with patch.object(graphics, "_directory", side_effect=AssertionError("private state")), \
+                patch.object(graphics, "manifest", side_effect=AssertionError("manifest")), \
+                patch("xenoid.backend.host_info", side_effect=AssertionError("graphics engine")):
+            self.assertFalse(graphics.enabled(self.root, self.state))
+            self.assertIsNone(RuntimeManager.rootfs_graphics_patch_identity(manager))
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.image.read_bytes(), ORIGINAL)
+
+    def test_empty_import_store_does_not_silently_disable_addon(self):
+        shutil.rmtree(self.root / ".xenoid/imports/rootfs-graphics" / self.patch_id)
+        self.assertTrue(graphics.enabled(self.root, self.state))
+        with self.assertRaisesRegex(graphics.GraphicsPatchError, "payload_unavailable"):
+            graphics.preflight(self.root)
+
+    def test_receipt_keeps_addon_selected_after_import_store_loss(self):
+        self.apply()
+        shutil.rmtree(self.root / ".xenoid")
+        self.assertTrue(graphics.enabled(self.root, self.state))
+        with self.assertRaisesRegex(graphics.GraphicsPatchError, "payload_unavailable"):
+            graphics.preflight(self.root)
+
+    def test_journal_recovery_still_selected_after_import_store_loss(self):
+        self.interrupt_before_stage_publish()
+        shutil.rmtree(self.root / ".xenoid")
+        with patch.object(graphics, "_payload", side_effect=AssertionError("payload request")):
+            self.assertTrue(graphics.enabled(self.root, self.state))
+            self.assertTrue(graphics.pending(self.root, self.state))
+
+    def test_activated_addon_rejects_missing_descriptor(self):
+        self.descriptor.unlink()
+        with self.assertRaisesRegex(graphics.GraphicsPatchError, "manifest_missing"):
+            graphics.enabled(self.root, self.state)
+
+    def test_import_store_symlink_does_not_silently_disable_addon(self):
+        store = self.root / ".xenoid/imports/rootfs-graphics"
+        shutil.rmtree(store)
+        store.symlink_to(self.directory / "missing-payload")
+        self.assertTrue(graphics.enabled(self.root, self.state))
+        with self.assertRaisesRegex(graphics.GraphicsPatchError, "parent_untrusted"):
+            graphics.preflight(self.root)
+
+    def test_activation_probe_propagates_permission_errors(self):
+        with patch.object(Path, "lstat", side_effect=PermissionError("unreadable activation")):
+            with self.assertRaises(PermissionError):
+                graphics.enabled(self.root, self.state)
 
     def test_no_pending_journal_does_not_touch_image_payload_or_create_state(self):
         self.image.unlink()

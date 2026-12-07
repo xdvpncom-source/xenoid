@@ -12,6 +12,8 @@ Xenoid is a controlled Android 13 ARM64 runtime for mobile security work on Appl
 
 A successful `up` means the runtime, daemon, device profile, protection, storage, and configured services are ready. Partial readiness is failure. Unsupported hosts, ambiguous ownership, and stale artifacts are rejected rather than guessed through.
 
+This fork also includes optional Linux ARM64 fleet CPU graphics integration. Install the verified payload using the [graphics addon instructions](https://github.com/xdvpncom-source/xenoid-arm64-manager/tree/main/addons/rootfs-graphics) before using it. The tracked descriptor alone does not activate the addon in a bare checkout. An imported payload store or retained per-device patch record selects the addon; missing or invalid activated inputs fail validation. The addon preserves the existing base image, persistent data and Xenoid touch input. Its qualification and software-rendering limitations are documented with the addon release.
+
 ## Capabilities
 
 - Persistent Android 13 `arm64-v8a` instances backed by redroid `64only`.

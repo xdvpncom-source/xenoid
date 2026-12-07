@@ -124,8 +124,16 @@ def _sha(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def selected(root: Path) -> bool:
-    return os.path.lexists(Path(root) / "data/graphics/rootfs-patch.json")
+    return _present(Path(root) / "data/graphics/rootfs-patch.json")
 
 
 def _disabled(state: Path) -> dict[str, Any] | None:
@@ -142,10 +150,15 @@ def _disabled(state: Path) -> dict[str, Any] | None:
 
 
 def enabled(root: Path, state_path: Path) -> bool:
-    """Read the per-device choice without creating state for new devices."""
-    if not selected(Path(root)):
+    """Select an imported addon, retaining failed or interrupted installations."""
+    root, state = Path(root), Path(state_path)
+    # The source-controlled descriptor alone must not change ordinary startup.
+    # Retained device records keep the addon selected if its imports are lost.
+    if not _present(root / ".xenoid/imports/rootfs-graphics") and not any(
+        _present(state / name) for name in (RECEIPT, JOURNAL, DISABLED)
+    ):
         return False
-    state = Path(state_path)
+    require(selected(root), "manifest_missing")
     if os.path.lexists(state):
         _directory(state)
     return _disabled(state) is None
