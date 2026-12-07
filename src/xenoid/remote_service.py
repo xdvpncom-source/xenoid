@@ -44,6 +44,8 @@ from .device_identity import IdentityError, RegenerationJournal
 from .mcp_server import (
     MCPRuntime,
     call_tool,
+    prepare_proxy_diagnostic,
+    finish_proxy_diagnostic,
     tools as local_tools,
 )
 from .operation_lock import instance_operation_lock as shared_operation_lock
@@ -95,9 +97,9 @@ REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {
     "xenoid_daemon_health": _remote_policy("read", False),
     "xenoid_google_services_status": _remote_policy("read", False, "requireRuntime"),
     "xenoid_proxy_status": _remote_policy("read", False),
-    # A check records a fresh generation/runtime proof, so serialize it with
-    # other instance mutations. A failed proof may quarantine the proxy, so it
-    # belongs to control rather than read scope.
+    # Check allocation changes state and remains CONTROL authorized. Continuous
+    # diagnostics release both owner locks after the exact check is allocated;
+    # legacy checks retain their serialized/quarantine behavior.
     "xenoid_proxy_check": _remote_policy("control", True),
     "xenoid_location_list": _remote_policy("read", False),
     "xenoid_location_status": _remote_policy("read", False, "check"),
@@ -861,7 +863,7 @@ class ServiceApplication:
             value = {"ok": False, "error": "instance_not_available"}
             return _complete_result(value, is_error=True)
 
-        def invoke(runtime: MCPRuntime) -> dict[str, Any]:
+        def invoke(runtime: MCPRuntime, operation: Callable[[], Any] | None = None) -> dict[str, Any]:
             try:
                 execution_timeout = (
                     7200.0
@@ -869,7 +871,7 @@ class ServiceApplication:
                     else (900.0 if policy.mutating else 60.0)
                 )
                 with command_timeout(execution_timeout):
-                    raw = self._tool_caller(runtime, name, validated)
+                    raw = operation() if operation is not None else self._tool_caller(runtime, name, validated)
                 value, is_error = _tool_result_to_value(raw)
             except subprocess.TimeoutExpired:
                 value, is_error = {
@@ -926,7 +928,10 @@ class ServiceApplication:
                         return _complete_result(value, is_error=True)
                 if not bool(validated.get("dryRun", False)):
                     current.manager.migrate_legacy_token_state()
-                return invoke(current)
+                prepared = prepare_proxy_diagnostic(current) if name == "xenoid_proxy_check" else None
+                if prepared is None:
+                    return invoke(current)
+        return invoke(current, lambda: finish_proxy_diagnostic(prepared))
 
     def dispatch(
         self,

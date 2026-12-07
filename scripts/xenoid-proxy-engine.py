@@ -9,6 +9,15 @@ import select, signal, socket, stat, struct, subprocess, sys, tempfile, time, uu
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+def routing_module():
+ # install-control must run before the installed companion library is updated.
+ # Resolve routing only for config actions, after control publication completes.
+ import importlib
+ module_root=Path("/usr/lib/xenoid-proxy/python")
+ if not module_root.is_dir():module_root=Path(__file__).resolve().parents[1]/"src"
+ sys.path.insert(0,str(module_root))
+ return importlib.import_module("xenoid.proxy_source")
+
 SCHEMA="dev.xenoid.proxy-engine/v1"; IPC_SCHEMA="dev.xenoid.proxy-engine.ipc/v1"
 OWNER_SCHEMA="dev.xenoid.proxy-engine.ownership/v1"; CONTROL_SCHEMA="dev.xenoid.proxy-engine.control/v1"
 ASSET_URL="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/mihomo-linux-arm64-v1.19.29.gz"
@@ -433,12 +442,18 @@ def control_paths():
 def control_digest(files):return hashlib.sha256(json.dumps(files,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 def install_control(m):
  require_systemd();install_deps();install_prerequisites();validate_accounts(m,True);mkdir(ASSETS,0o711);install_sandbox(m)
- root=Path(__file__).resolve().parent;install_file(root/"xenoid-proxy-engine.py",ENGINE_HELPER,0o555);install_file(root/"xenoid-proxy-agent@.service",AGENT_SERVICE,0o644)
+ root=Path(__file__).resolve().parent;unit_source=root/"xenoid-proxy-agent@.service";unit_changed=True
+ try:AGENT_SERVICE.lstat()
+ except FileNotFoundError:pass
+ else:
+  root_file(AGENT_SERVICE,0o644)
+  unit_changed=AGENT_SERVICE.read_bytes()!=unit_source.read_bytes()
+ install_file(root/"xenoid-proxy-engine.py",ENGINE_HELPER,0o555);install_file(unit_source,AGENT_SERVICE,0o644)
  for source_name in ("xenoid-proxy-agent.py","xenoid-proxy-compile-worker.py","xenoid-proxy-fetch-worker.py"):install_file(root/source_name,Path("/usr/libexec")/source_name,0o555)
  package=PYTHON_ROOT/"xenoid";mkdir(package,0o755)
  for source_name in ("__init__.py","proxy_source.py","proxy_protocol.py"):install_file(root/"xenoid"/source_name,package/source_name,0o444)
  paths=control_paths();files={str(path):sha(path) for path in paths};atomic(CONTROL_RECORD,json.dumps({"schema":CONTROL_SCHEMA,"controlDigest":control_digest(files),"files":files},sort_keys=True,separators=(",",":")).encode()+b"\n",0o600)
- if systemd():run([tool("systemctl"),"daemon-reload"],code="systemd_failed")
+ if unit_changed and systemd():run([tool("systemctl"),"daemon-reload"],code="systemd_failed")
 def install_asset(m):
  validate_control();validate_accounts(m);mkdir(ASSETS,0o711);valid_asset=False
  try:validate_binary(m);valid_asset=True
@@ -645,11 +660,13 @@ def listener(value,hosts,port):
 def validate_config(m,c):
  if not isinstance(c,dict):raise Error("config_invalid")
  top={"mode","log-level","allow-lan","bind-address","find-process-mode","ipv6","hosts","listeners","external-controller","tun","iptables","profile","geo-auto-update","sniffer","dns","proxies","proxy-groups","rules","secret"}
- if set(c)!=top or c["mode"]!="global" or c["log-level"]!="info" or c["allow-lan"] is not True or c["bind-address"]!="*" or c["find-process-mode"]!="off" or not isinstance(c["ipv6"],bool) or c["geo-auto-update"] is not False:raise Error("config_invalid")
+ if set(c)!=top or c["mode"] not in ("global","rule") or c["log-level"]!="info" or c["allow-lan"] is not True or c["bind-address"]!="*" or c["find-process-mode"]!="off" or not isinstance(c["ipv6"],bool) or c["geo-auto-update"] is not False:raise Error("config_invalid")
  ipv6_allowed=c["ipv6"]
- if c["tun"]!={"enable":False} or c["iptables"]!={"enable":False} or c["profile"]!={"store-selected":False,"store-fake-ip":False} or c["rules"]!=["MATCH,GLOBAL"]:raise Error("config_invalid")
+ if c["tun"]!={"enable":False} or c["iptables"]!={"enable":False} or c["profile"]!={"store-selected":False,"store-fake-ip":False}:raise Error("config_invalid")
  expected_sniffer={"enable":True,"force-dns-mapping":True,"parse-pure-ip":True,"override-destination":True,"sniff":{"HTTP":{"ports":[80,"8080-8880"]},"TLS":{"ports":[443,8443]},"QUIC":{"ports":[443,8443]}}}
  if c["sniffer"]!=expected_sniffer:raise Error("config_invalid")
+ try:routing_policy=routing_module().validate_proxy_routing_config(c)
+ except (ValueError,KeyError,TypeError) as exc:raise Error("config_invalid") from exc
  listeners=c["listeners"]
  if not isinstance(listeners,list) or not all(isinstance(listener,dict) for listener in listeners):raise Error("config_invalid")
  listener_ports=tuple(item.get("port") for item in listeners)
@@ -673,6 +690,8 @@ def validate_config(m,c):
   transparent_ports=((listener_ports[0],),(listener_ports[1],))
  dns_port,controller_port=(1053,9091) if candidate=="a" else (1054,9092);dns=c["dns"];secret=c["secret"]
  expected_dns={"enable":True,"listen":f"[::]:{dns_port}","enhanced-mode":"redir-host","respect-rules":True,"ipv6":ipv6_allowed,"nameserver":["https://8.8.8.8/dns-query#GLOBAL","https://8.8.4.4/dns-query#GLOBAL"],"proxy-server-nameserver":["https://8.8.8.8/dns-query#DIRECT","https://8.8.4.4/dns-query#DIRECT"]}
+ routing_dns=routing_module().proxy_routing_dns_policy(routing_policy)
+ if routing_dns:expected_dns["nameserver-policy"]=routing_dns
  if dns!=expected_dns or c["external-controller"]!=f"127.0.0.1:{controller_port}" or not isinstance(secret,str) or not SECRET.fullmatch(secret):raise Error("config_invalid")
  proxy_keys={
   "http":{"name","type","server","port","udp","username","password","tls","sni","skip-cert-verify","fingerprint","alpn"},
@@ -797,6 +816,8 @@ def write_config(m,o,payload,expected_generation=None):
  generation=integer(envelope["generation"],m["generation"],(1<<63)-1)
  if expected_generation is not None and generation!=expected_generation:raise Error("ipc_request_invalid")
  incoming=envelope["config"];logical,*_=validate_config(m,incoming)
+ try:routing_module().validate_proxy_routing_config(incoming,routing_module().load_proxy_routing_policy())
+ except (ValueError,KeyError,TypeError) as exc:raise Error("routing_policy_invalid") from exc
  if incoming["hosts"] or logical!="a":raise Error("config_invalid")
  existing=o.get("candidate")
  if isinstance(existing,dict) and existing.get("generation")==generation:
@@ -906,23 +927,32 @@ def container_netns(m):
  except Exception as exc:raise Error("runtime_identity_mismatch") from exc
  if runtime_inspect(m).get("State",{}).get("Pid")!=pid:raise Error("runtime_identity_mismatch")
  return pid,start,inode
-def android_data_interface(base):
- try: lines=run([*base,"-o","-4","address","show","scope","global"],capture=True,code="ipv6_unsupported").stdout.decode("ascii","strict").splitlines()
- except UnicodeError as exc:raise Error("ipv6_unsupported") from exc
- interfaces=set()
- for line in lines:
-  tokens=line.split()
-  if len(tokens)<2:raise Error("ipv6_unsupported")
-  candidate=tokens[1].split("@",1)[0]
-  if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}",candidate):raise Error("ipv6_unsupported")
-  interfaces.add(candidate)
- if len(interfaces)!=1:raise Error("ipv6_unsupported")
- return next(iter(interfaces))
+def android_data_interface(base,m):
+ # A VPN legitimately adds another global IPv4 interface. Validate only the
+ # manifest-owned underlay; never treat tun0 as its replacement or modify it.
+ interface="rmnet_data0"
+ # Do not pass -4: iproute2 omits the link-layer MAC in IPv4-only output.
+ raw=run([*base,"-j","address","show","dev",interface,"scope","global"],capture=True,code="ipv6_unsupported").stdout
+ try:
+  if len(raw)>65536:raise ValueError
+  links=json.loads(raw.decode("ascii","strict"))
+  if not isinstance(links,list) or len(links)!=1:raise ValueError
+  link=links[0]
+  if not isinstance(link,dict) or link.get("ifname")!=interface:raise ValueError
+  index=link.get("ifindex")
+  if isinstance(index,bool) or not isinstance(index,int) or index<=0:raise ValueError
+  if link.get("address")!=m["android"]["mac"]:raise ValueError
+  addresses=link.get("addr_info")
+  if not isinstance(addresses,list) or not all(isinstance(item,dict) for item in addresses):raise ValueError
+  owned=[item for item in addresses if item.get("family")=="inet" and item.get("scope")=="global" and item.get("local")==m["android"]["ipv4"]]
+  if len(owned)!=1 or owned[0].get("prefixlen")!=28:raise ValueError
+ except (UnicodeError,ValueError,KeyError,TypeError) as exc:raise Error("ipv6_unsupported") from exc
+ return interface
 def android_ipv6(m,pid,repair=False):
  base=[tool("nsenter"),"--target",str(pid),"--net",tool("ip")];address=m["android"]["ipv6"];network=ipaddress.ip_network(address+"/64",strict=False);gateway=str(network.network_address+1);interface="rmnet_data0"
- # The runtime renames the container data link to rmnet_data0 before Android
- # boots; the dynamic resolver only cross-checks that single-interface invariant.
- if android_data_interface(base)!=interface:raise Error("ipv6_unsupported")
+ # The runtime renames the owned container link before Android boots. Other
+ # application-managed interfaces do not invalidate that underlay identity.
+ if android_data_interface(base,m)!=interface:raise Error("ipv6_unsupported")
  try:
   interface_index=integer(int(run([*base,"-o","link","show","dev",interface],capture=True,code="ipv6_unsupported").stdout.decode("ascii","strict").split(":",1)[0]),1,(1<<31)-1)
  except (ValueError,IndexError,UnicodeError) as exc:raise Error("ipv6_unsupported") from exc
@@ -975,9 +1005,14 @@ def launch(m,o,p,c,g,n):
  raise Error("engine_start_failed")
 def checked_process(m,path,generation,candidate):
  record=read_json(path,"process_identity_mismatch");pid=record.get("pid")
- if not isinstance(pid,int):raise Error("process_identity_mismatch")
- current=identity(m,pid)
- if any(record.get(key)!=value for key,value in current.items()) or record.get("generation")!=generation or record.get("candidate")!=candidate or record.get("supervisor")!="systemd-unit":raise Error("process_identity_mismatch")
+ if isinstance(pid,bool) or not isinstance(pid,int) or pid<=1 or record.get("generation")!=generation or record.get("candidate")!=candidate or record.get("supervisor")!="systemd-unit" or record.get("binarySha256")!=m["engine"]["binarySha256"]:raise Error("process_identity_mismatch")
+ # A recorded process which no longer exists is repairable. A live PID with
+ # another start time, executable or namespace remains an ownership failure.
+ try:current=identity(m,pid)
+ except Error:
+  if not Path(f"/proc/{pid}").exists():raise Error("engine_process_failed")
+  raise
+ if any(record.get(key)!=value for key,value in current.items()):raise Error("process_identity_mismatch")
  return record
 def health(m,child,ports,secret,udp_allowed,ipv6_allowed=True,record=None):
  deadline=time.monotonic()+20
@@ -994,6 +1029,16 @@ def health(m,child,ports,secret,udp_allowed,ipv6_allowed=True,record=None):
    if not response.returncode:return
   time.sleep(.25)
  raise Error("engine_health_failed")
+def failure_policy_status(m):
+ policy=routing_module().load_proxy_routing_policy().get("failure_policy")
+ if policy is not None:policy=routing_module().normalize_proxy_failure_policy(policy)
+ digest=hashlib.sha256(json.dumps(policy,sort_keys=True,separators=(",",":")).encode()).hexdigest() if policy is not None else ""
+ return {"ok":True,"failurePolicy":policy,"failurePolicyDigest":digest}
+def retry_proxy_policy():
+ policy=routing_module().load_proxy_routing_policy().get("failure_policy")
+ if policy is None:return False
+ routing_module().normalize_proxy_failure_policy(policy)
+ return policy["mode"]=="retry_proxy"
 def outbound_ready(m,controller_port,secret):
  data=("silent\nfail\nmax-time = 8\n"+f'header = "Authorization: Bearer {secret}"\n').encode()
  url=(f"http://127.0.0.1:{controller_port}/proxies/GLOBAL/delay"
@@ -1050,7 +1095,12 @@ def apply(m,o,target="candidate",commit=False,expected_generation=None):
  if commit:
   if o["phase"]!="applied-pending" or not isinstance(o.get("candidate"),dict):raise Error("apply_not_pending")
   meta=o["candidate"];path=Path(meta["path"]);_,tp,dp,cp,secret,udp_allowed,ipv6_allowed=candidate_config(m,path,meta["name"]);pending=checked_process(m,proc_path(m,"pending-process"),meta["generation"],meta["name"])
-  configure(m,meta["name"],tp,dp,udp_allowed,ipv6_allowed);health(m,None,(tp,dp,cp),secret,udp_allowed,ipv6_allowed,{"stateName":"pending-process","generation":pending["generation"],"candidate":pending["candidate"]});activate(m,meta["name"])
+  # Staging already configured/activated this candidate before the agent's
+  # local structural acceptance (and, in legacy mode, Android probe). Reapplying those rules here would flush the
+  # meters and invalidate that proof without changing generation/runtimeEpoch.
+  health(m,None,(tp,dp,cp),secret,udp_allowed,ipv6_allowed,{"stateName":"pending-process","generation":pending["generation"],"candidate":pending["candidate"]})
+  observed=status(m,o,expected_generation=meta["generation"])
+  if (observed.get("ok") is not True or observed.get("structuralApplied") is not True or observed.get("phase")!="active" or observed.get("generation")!=meta["generation"] or any(observed.get(key)!=m[key] for key in ("instanceId","resourceTag","runtimeEpoch","manifestDigest"))):raise Error("engine_structure_mismatch")
   config_path=Path(m["paths"]["config"]);candidate_bytes=path.read_bytes();proxy_user=pwd.getpwnam(m["users"]["proxy"])
   stop(m,"process");os.replace(proc_path(m,"pending-process"),proc_path(m,"process"));atomic(config_path,candidate_bytes,0o640,0,proxy_user.pw_gid)
   o["appliedGeneration"],o["activeCandidate"]=meta["generation"],meta["name"];o["candidate"]=o["previous"]=None;o["phase"]="applied";save_owner(m,o);return
@@ -1063,7 +1113,9 @@ def apply(m,o,target="candidate",commit=False,expected_generation=None):
  apply_stage("topology",topology,m,o);apply_stage("policy",policy,m,o);apply_stage("dataplane",dataplane,m,o)
  configure(m,meta["name"],tproxy_port,dns_port,udp_allowed,ipv6_allowed)
  child=launch(m,o,path,meta["name"],meta["generation"],"pending-process")
- try:health(m,child,(tproxy_port,dns_port,controller_port),secret,udp_allowed,ipv6_allowed);activate(m,meta["name"]);outbound_ready(m,controller_port,secret)
+ try:
+  health(m,child,(tproxy_port,dns_port,controller_port),secret,udp_allowed,ipv6_allowed);activate(m,meta["name"])
+  if not retry_proxy_policy():outbound_ready(m,controller_port,secret)
  except Error:quarantine(m,o);stop(m,"pending-process",child);raise
  o["previous"]={"generation":o["appliedGeneration"],"name":o["activeCandidate"]} if isinstance(o["appliedGeneration"],int) and o["activeCandidate"] in ("a","b") else None;o["phase"]="applied-pending";save_owner(m,o)
 def _iptables_absent(command):
@@ -1080,24 +1132,36 @@ def _iptables_absent(command):
   return run([*base,"-w","-t",table,"-S",chain_name],check=False).returncode!=0
  return False
 def _ip_absent(command):
+ if not command:return False
+ namespace_prefix=[]
  if Path(command[0]).name=="nsenter":
-  net=next((arg.split("=",1)[1] for arg in command[1:] if arg.startswith("--net=")),None)
-  return isinstance(net,str) and not Path(net).exists()
- if Path(command[0]).name!="ip":return False
+  # An existing namespace does not imply its old owned IP object still
+  # exists. Keep that namespace when checking the inner operation.
+  if len(command)<4 or not command[1].startswith("--net=") or command[2]!="--":return False
+  net=command[1].split("=",1)[1]
+  if not Path(net).exists():return True
+  namespace_prefix=command[:3];command=command[3:]
+ if not command or Path(command[0]).name!="ip":return False
  if "netns" in command and "del" in command:
   return not (Path("/run/netns")/command[command.index("del")+1]).exists()
  if "netns" in command and "exec" in command and not (Path("/run/netns")/command[command.index("exec")+1]).exists():return True
  if "link" in command and "del" in command:
   dev=command[command.index("del")+1] if command[command.index("del")+1]!="dev" else command[command.index("del")+2]
-  prefix=command[:command.index("link")];return run([*prefix,"link","show","dev",dev],check=False).returncode!=0
+  prefix=namespace_prefix+command[:command.index("link")];output=run([*prefix,"link","show","dev",dev],capture=True,capture_error=True,check=False)
+  error=(output.stderr or b"").decode("ascii","ignore").strip()
+  return output.returncode!=0 and error in (f'Device "{dev}" does not exist.',f'Cannot find device "{dev}"')
  operation="rule" if "rule" in command else "route" if "route" in command else None
  if operation is None:return False
- index=command.index(operation);prefix=command[:index]
+ index=command.index(operation);prefix=namespace_prefix+command[:index]
  if operation=="rule":
-  priority=command[command.index("priority")+1];output=run([*prefix,"rule","show"],capture=True,check=False)
-  return output.returncode!=0 or not any(line.lstrip().startswith(f"{priority}:") for line in output.stdout.decode("ascii","ignore").splitlines())
- table=command[command.index("table")+1];destination=command[command.index("table")+2];output=run([*prefix,"route","show","table",table],capture=True,check=False)
- return output.returncode!=0 or not any(destination in line.split() for line in output.stdout.decode("ascii","ignore").splitlines())
+  priority=command[command.index("priority")+1];output=run([*prefix,"rule","show"],capture=True,capture_error=True,check=False)
+  return output.returncode==0 and not any(line.lstrip().startswith(f"{priority}:") for line in output.stdout.decode("ascii","ignore").splitlines())
+ table=command[command.index("table")+1];destination=command[command.index("table")+2];output=run([*prefix,"route","show","table",table],capture=True,capture_error=True,check=False)
+ if output.returncode:
+  error=(output.stderr or b"").decode("ascii","ignore").strip()
+  return error in ("Error: ipv4: FIB table does not exist.\nDump terminated","Error: ipv6: FIB table does not exist.\nDump terminated")
+ return not any(destination in line.split() for line in output.stdout.decode("ascii","ignore").splitlines())
+
 def flush_owned_chains(resources):
  for resource in resources:
   command=resource.get("delete")
@@ -1203,7 +1267,28 @@ def status(m,o,expected_generation=None):
  wire_generation=generation if structural else o["appliedGeneration"] if o["appliedGeneration"] is not None else m["generation"]
  if expected_generation is not None:wire_generation=max(wire_generation,expected_generation)
  capabilities={f"v{family}{capability}Proxy":False for family in ("4","6") for capability in ("Dns","Tcp","Udp")}
- return {"ok":True,"instanceId":m["instanceId"],"resourceTag":m["resourceTag"],"runtimeEpoch":m["runtimeEpoch"],"generation":wire_generation,"manifestDigest":m["manifestDigest"],"phase":phase,"structuralApplied":structural or offok,"dataPlaneVerified":offok,"capabilities":capabilities,"counters":counters,"selectedNode":"","nodeCount":0}
+ result={"ok":True,"instanceId":m["instanceId"],"resourceTag":m["resourceTag"],"runtimeEpoch":m["runtimeEpoch"],"generation":wire_generation,"manifestDigest":m["manifestDigest"],"phase":phase,"structuralApplied":structural or offok,"dataPlaneVerified":offok,"capabilities":capabilities,"counters":counters,"selectedNode":"","nodeCount":0}
+ failure_policy=routing_module().load_proxy_routing_policy().get("failure_policy")
+ if failure_policy is not None:
+  failure_policy=routing_module().normalize_proxy_failure_policy(failure_policy);result.update(failurePolicy=failure_policy,failurePolicyDigest=hashlib.sha256(json.dumps(failure_policy,sort_keys=True,separators=(",",":")).encode()).hexdigest())
+ return result
+def liveness(m,o,expected_generation=None):
+ # No external request, netfilter walk, sysctl or routing mutation. The full
+ # audit remains mandatory on apply/repair/manual checks and periodic refresh.
+ validate_control();validate_ipc(m)
+ phase=o["phase"];process=None;generation=None;candidate=None;config_path=None
+ if phase=="applied":process=proc_path(m,"process");generation=o["appliedGeneration"];candidate=o["activeCandidate"];config_path=Path(m["paths"]["config"])
+ elif phase=="applied-pending":
+  meta=o.get("candidate")
+  if isinstance(meta,dict):process=proc_path(m,"pending-process");generation=meta["generation"];candidate=meta["name"];config_path=Path(meta["path"])
+ if process is None or not process.exists():raise Error("engine_process_failed")
+ checked_process(m,process,generation,candidate)
+ _,_,_,controller_port,secret,_,_=candidate_config(m,config_path,candidate)
+ data=("silent\nfail\nmax-time = 2\n"+f'header = "Authorization: Bearer {secret}"\n').encode()
+ response=run([*netns_command(m["proxyNamespace"]),tool("curl"),"--config","-",f"http://127.0.0.1:{controller_port}/version"],data=data,check=False)
+ if response.returncode:raise Error("engine_health_failed")
+ checked_process(m,process,generation,candidate)
+ return {"ok":True,"instanceId":m["instanceId"],"resourceTag":m["resourceTag"],"runtimeEpoch":m["runtimeEpoch"],"generation":generation,"manifestDigest":m["manifestDigest"],"phase":"active","structuralApplied":True,"dataPlaneVerified":False,"capabilities":{f"v{family}{capability}Proxy":False for family in ("4","6") for capability in ("Dns","Tcp","Udp")},"counters":{},"selectedNode":"","nodeCount":0}
 def remove_owned_tree(path,uid,gid):
  flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
  try:root_fd=os.open(path,flags);root=os.fstat(root_fd)
@@ -1553,6 +1638,7 @@ def serve(m,listener):
    if method=="writeConfig" and request["body"]=={} and len(fds)==1:write_config(manifest,ownership,sealed(fds[0]),generation);body={}
    elif method=="apply" and isinstance(request["body"],dict) and set(request["body"])=={"target","commit"} and isinstance(request["body"]["commit"],bool):apply(manifest,ownership,request["body"]["target"],request["body"]["commit"],generation);body=status(manifest,ownership,generation)
    elif method=="status" and request["body"]=={} and not fds:body=status(manifest,ownership,generation)
+   elif method=="liveness" and request["body"]=={} and not fds:body=liveness(manifest,ownership,generation)
    elif method=="prepare" and request["body"]=={} and not fds:prepare_runtime(manifest,ownership);body={}
    elif method=="off" and request["body"]=={} and not fds:off(manifest,ownership,generation);body=status(manifest,ownership,generation)
    elif method=="quarantine" and request["body"]=={} and not fds:quarantine(manifest,ownership);body={}
@@ -1614,7 +1700,7 @@ def service_launch(m,o):
   raise
 def parser():
  p=Parser(allow_abbrev=False);s=p.add_subparsers(dest="action",required=True)
- for x in ("check-control","prepare-host","install-control","install-asset","discard-key","prepare","write-config","apply","off","status","quarantine","cleanup","service"):q=s.add_parser(x,allow_abbrev=False);q.add_argument("--manifest",required=True)
+ for x in ("check-control","prepare-host","install-control","install-asset","discard-key","prepare","write-config","apply","off","status","failure-policy","quarantine","cleanup","service"):q=s.add_parser(x,allow_abbrev=False);q.add_argument("--manifest",required=True)
  return p
 def main(argv=None):
  lock_fd=-1
@@ -1631,7 +1717,12 @@ def main(argv=None):
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode) or (metadata.st_uid,metadata.st_gid,stat.S_IMODE(metadata.st_mode))!=(0,0,expected_mode) or any(parent.iterdir()):raise Error("ownership_mismatch")
     if arguments.action=="cleanup":parent.rmdir()
    print('{"notPrepared":true,"ok":true}');return 0
-  manifest=load_manifest(arguments.manifest);mkdir(LOCK.parent,0o755);lock_fd=os.open(LOCK,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC|os.O_NOFOLLOW,0o600);fcntl.flock(lock_fd,fcntl.LOCK_EX)
+  manifest=load_manifest(arguments.manifest)
+  if arguments.action=="failure-policy":
+   # Root-owned manifest/runtime validation, then read only: no owner creation,
+   # lock directory, process, route, socket or external request is necessary.
+   live(manifest);print(json.dumps(failure_policy_status(manifest),sort_keys=True,separators=(",",":")));return 0
+  mkdir(LOCK.parent,0o755);lock_fd=os.open(LOCK,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC|os.O_NOFOLLOW,0o600);fcntl.flock(lock_fd,fcntl.LOCK_EX)
   if arguments.action=="cleanup":
    if not owner_path(manifest).exists():
     runtime=RUN/manifest["resourceTag"];state=manifest["_state"]

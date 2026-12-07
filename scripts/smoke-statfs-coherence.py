@@ -9,7 +9,11 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
+import argparse
+_parser = argparse.ArgumentParser(description=__doc__)
+_parser.add_argument('--project-root', type=pathlib.Path)
+_arguments = _parser.parse_args()
+ROOT = (_arguments.project_root or pathlib.Path(__file__).resolve().parents[1]).resolve(strict=True)
 
 
 def run_parallel_first_use_stress() -> dict[str, object]:
@@ -157,7 +161,7 @@ int main(int argc, char **argv) {
 #include <sys/types.h>
 uid_t xenoid_test_getuid(void) { return 10000; }
 """
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='probe-') as directory:
         root = pathlib.Path(directory)
         profile = root / "profile"
         profile.mkdir()
@@ -169,6 +173,8 @@ uid_t xenoid_test_getuid(void) { return 10000; }
         probe = root / "probe"
         probe_c.write_text(probe_source, encoding="utf-8")
         uid_c.write_text(uid_source, encoding="utf-8")
+        host_header = root / 'host-libc-probes.h'
+        host_header.write_text('#ifndef XENOID_HOST_LIBC_PROBES_H\n#define XENOID_HOST_LIBC_PROBES_H\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#include <dirent.h>\n#include <sys/stat.h>\n#if defined(__GLIBC__)\n#define statx xenoid_host_statx_probe\n#define getdents64 xenoid_host_getdents64_probe\n#endif\n#endif\n', encoding='utf-8')
         build_shared = subprocess.run(
             [
                 cc,
@@ -176,6 +182,9 @@ uid_t xenoid_test_getuid(void) { return 10000; }
                 "-shared",
                 "-fPIC",
                 "-O2",
+                *(["-Wl,-Bsymbolic-functions"] if sys.platform == "linux" else []),
+                "-include",
+                str(host_header),
                 "-DXENOID_HOST_TEST",
                 "-DXENOID_COMBINED_SHIM",
                 "-Dgetuid=xenoid_test_getuid",
@@ -226,6 +235,7 @@ uid_t xenoid_test_getuid(void) { return 10000; }
         )
         return {
             "ok": run.returncode == 0 and run.stdout.strip() == "failures=0",
+            "fixtureDirectory": str(root),
             "returncode": run.returncode,
             "stdout": run.stdout,
             "stderr": run.stderr,

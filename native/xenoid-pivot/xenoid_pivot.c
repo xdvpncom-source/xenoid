@@ -64,31 +64,53 @@ static void make_userdata_alias(void) {
     if (symlink("../../../sda", alias) < 0) die("symlink %s", alias);
 }
 
-/* minimal loop setup without lib: find free loop, attach image */
+/* Use the loop driver's direct-I/O path so image blocks do not occupy a
+ * second, backing-file page cache inside the Android memory cgroup.  Configure
+ * atomically and verify the kernel accepted DIO; unsupported hosts fail before
+ * mounting rather than silently reverting to buffered I/O. */
 static int loop_attach_rw(const char *img, char *loopdev, size_t n, int rw) {
-    int ctl = open("/dev/loop-control", O_RDWR);
+    int ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
     if (ctl < 0) die("open loop-control");
-    int idx = ioctl(ctl, 0x4C82 /*LOOP_CTL_GET_FREE*/);
+    int idx = ioctl(ctl, LOOP_CTL_GET_FREE);
     close(ctl);
     if (idx < 0) die("LOOP_CTL_GET_FREE");
     snprintf(loopdev, n, "/dev/loop%d", idx);
-    int imgfd = open(img, rw ? O_RDWR : O_RDONLY);
+    int imgfd = open(img, (rw ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     if (imgfd < 0) die("open image %s", img);
-    int lfd = open(loopdev, rw ? O_RDWR : O_RDONLY);
+    struct stat image_stat;
+    if (fstat(imgfd, &image_stat) < 0) die("fstat image %s", img);
+    int lfd = open(loopdev, (rw ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     if (lfd < 0) {
-        /* node may not exist in container /dev; mknod it */
         mknod(loopdev, S_IFBLK | 0600, makedev(7, idx));
-        lfd = open(loopdev, rw ? O_RDWR : O_RDONLY);
+        lfd = open(loopdev, (rw ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     }
     if (lfd < 0) die("open %s", loopdev);
-    if (ioctl(lfd, LOOP_SET_FD, imgfd) < 0) die("LOOP_SET_FD");
-    struct loop_info64 info = {0};
-    info.lo_flags = LO_FLAGS_AUTOCLEAR;
-    if (ioctl(lfd, LOOP_SET_STATUS64, &info) < 0) {
+    struct loop_config config = {0};
+    config.fd = imgfd;
+    config.info.lo_flags = LO_FLAGS_AUTOCLEAR | LO_FLAGS_DIRECT_IO |
+                           (rw ? 0 : LO_FLAGS_READ_ONLY);
+    if (ioctl(lfd, LOOP_CONFIGURE, &config) < 0) {
         int saved = errno;
-        ioctl(lfd, LOOP_CLR_FD, 0);
+        /* Configuration never succeeded: a racing owner's loop is not ours. */
+        close(lfd);
+        close(imgfd);
         errno = saved;
-        die("LOOP_SET_STATUS64");
+        die("LOOP_CONFIGURE direct I/O %s", loopdev);
+    }
+    struct loop_info64 actual = {0};
+    int status = ioctl(lfd, LOOP_GET_STATUS64, &actual);
+    unsigned int required = config.info.lo_flags;
+    if (status < 0 || (actual.lo_flags & required) != required ||
+        (!!(actual.lo_flags & LO_FLAGS_READ_ONLY) != !rw) ||
+        actual.lo_device != (unsigned long long)image_stat.st_dev ||
+        actual.lo_inode != (unsigned long long)image_stat.st_ino) {
+        int saved = status < 0 ? errno : EPROTO;
+        /* Only a successful atomic configuration gives us detach ownership. */
+        ioctl(lfd, LOOP_CLR_FD, 0);
+        close(lfd);
+        close(imgfd);
+        errno = saved;
+        die("LOOP_GET_STATUS64 direct I/O verification %s", loopdev);
     }
     close(imgfd);
     return lfd;

@@ -474,6 +474,20 @@ static void response_operator(RIL_Token token) {
     char *values[3]={profile.carrier,profile.carrier,numeric};complete(token,RIL_E_SUCCESS,values,sizeof(values));
 }
 
+static int baseband_version(char version[PROP_VALUE_MAX]) {
+    int size=__system_property_get("ro.build.expect.baseband",version);
+    if(size<=0){
+        /* No selected metadata: retain the legacy runtime contract. */
+        snprintf(version,PROP_VALUE_MAX,"%s","g5300g-230605-230621-B-10346107");
+        return 0;
+    }
+    for(int i=0;i<size;i++){
+        char c=version[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='_'||c=='-'))return -1;
+    }
+    return 0;
+}
+
 static void response_device_identity(RIL_Token token,int kind) {
     static char imei[PROP_VALUE_MAX],imeisv[PROP_VALUE_MAX];
     if(__system_property_get("persist.xenoid.radio.imei",imei)<=0)snprintf(imei,sizeof(imei),"356938035643809");
@@ -537,7 +551,11 @@ static void on_request(int request,void *data,size_t length,RIL_Token token) {
         case RIL_REQUEST_GET_IMEI:response_device_identity(token,0);break;
         case RIL_REQUEST_GET_IMEISV:response_device_identity(token,2);break;
         case RIL_REQUEST_DEVICE_IDENTITY:response_device_identity(token,1);break;
-        case RIL_REQUEST_BASEBAND_VERSION:{static char version[]="g5300g-230605-230621-B-10346107";complete(token,RIL_E_SUCCESS,version,sizeof(version));break;}
+        case RIL_REQUEST_BASEBAND_VERSION:{
+            char version[PROP_VALUE_MAX];
+            if(baseband_version(version)){complete(token,RIL_E_GENERIC_FAILURE,NULL,0);return;}
+            complete(token,RIL_E_SUCCESS,version,strlen(version)+1);break;
+        }
         case RIL_REQUEST_VOICE_RADIO_TECH:{static int technology=RADIO_TECH_LTE;complete(token,RIL_E_SUCCESS,&technology,sizeof(technology));break;}
         case RIL_REQUEST_GET_CURRENT_CALLS:complete(token,RIL_E_SUCCESS,NULL,0);break;
         case RIL_REQUEST_IMS_REGISTRATION_STATE:{static int state[2]={0,RADIO_TECH_LTE};complete(token,RIL_E_SUCCESS,state,sizeof(state));break;}

@@ -366,9 +366,23 @@ Ordinary `proxy clear` refuses unreadable state. It never silently generates an 
 
 The Docker engine host must provide root/sudo, systemd, Python 3, iproute2, and IPv4/IPv6 netfilter support. Xenoid installs missing supported distro packages and a digest-pinned Mihomo binary on first use. The proxy namespace and listener stay on that host, including with a remote Linux Docker context; Android retains its normal cellular data interface (`rmnet_data0`) and route.
 
-If activation returns `data_plane_unverified`, inspect `./xenoid proxy status --check`. The per-instance quarantine intentionally remains closed until the exact current generation proves every requested IPv4/IPv6 DNS, TCP, and UDP capability. A stopped daemon, engine dependency failure, mismatched container identity, stale check, or inaccessible upstream cannot fall back to direct traffic. Use `./xenoid proxy off` to make an explicit fail-open operator decision, or fix the source/upstream and run `./xenoid proxy on`.
+For a legacy policy without `failure_policy`, if activation returns `data_plane_unverified`, inspect `./xenoid proxy status --check`. The per-instance quarantine intentionally remains closed until the exact current generation proves every requested IPv4/IPv6 DNS, TCP, and UDP capability. A stopped daemon, engine dependency failure, mismatched container identity, stale check, or inaccessible upstream cannot fall back to direct traffic. Use `./xenoid proxy off` to make an explicit fail-open operator decision, or fix the source/upstream and run `./xenoid proxy on`.
 
 Android application network checks treat raw route-netlink `RTM_GETLINK` `EACCES` as the expected Android 13 permission result, not as a network outage. Ordinary applications still use TCP/UDP, `RTM_GETADDR`, `RTM_GETROUTE`, Bionic `getifaddrs`, and Java `NetworkInterface`; isolated processes cannot create new non-Unix sockets. Privileged cellular verification belongs to `/system/bin/xenoid-netctl status rmnet_data0`, whose ioctl and rtnetlink results must remain successful and identical.
+
+### Optional proxy continuity policy
+
+The management panel can opt into `failure_policy` on the existing domain-routing policy:
+
+```json
+{"schema":"dev.xenoid.proxy-failure-policy/v1","mode":"retry_proxy","retry_delays_seconds":[5,15,60]}
+```
+
+The native controller persists that metadata through the existing encrypted desired-state owner. The signed agent report must match its current policy digest, generation and runtime. In this mode startup and regeneration require an owned, structurally valid transparent route; upstream availability is separate. A provider timeout never disables the source, stops a healthy engine, or releases non-exempt traffic directly. Existing domain exceptions are unchanged. Local process recovery and source-refresh retries use positive configured delays; there is no periodic external readiness gate.
+
+`proxy status --check` is an optional internet diagnostic. It can fail honestly while local routing remains ready and scripts continue. `upstreamState` is the last explicit diagnostic (`unknown`, `online`, or `retrying`), not continuous internet monitoring; `dataPlaneVerified` is never fabricated for an offline route. A dead provider still cannot deliver requests. Missing/unreadable credentials, foreign ownership, invalid configuration and stale runtime identity remain guarded.
+
+Policies without this optional field keep the legacy strict data-plane acceptance above. Before reverting to an older daemon that cannot read the new metadata, remove this opt-in through the current policy/controller owner and reconcile it; do not replace encrypted state or erase evidence. Ordinary daemon updates use the existing ArtifactBuilder and update-compatible install path; inspect `up --dry-run` before applying them.
 
 ## Root control
 

@@ -150,6 +150,12 @@ class LiveAcceptance:
             )
             self._emit(progress, started, "running", "control-observed")
 
+            graphics = _mapping_at(snapshot, "components.graphics")
+            # Legacy fixed-target GEN plans have no graphics artifact yet.
+            actions = _mapping_at(resolved_expected, "componentActions.deploy")
+            if graphics and ("glesRenderer" in actions or mode.startswith("doctor")):
+                checks.add("graphics", graphics.get("ok") is True, "graphics_not_ready")
+
             self._proxy_checks(
                 manager,
                 snapshot,
@@ -516,6 +522,15 @@ class LiveAcceptance:
                 )
             except Exception:
                 identity_ok = False
+        if running is True and getattr(getattr(manager, "cfg", None), "cold_profile", None) is not None:
+            profile = self._optional_call(manager, "cold_profile_status", budget)
+            profile_failure = profile.get("error")
+            if not isinstance(profile_failure, str) or profile_failure not in {
+                    "cold_profile_observation_failed", "cold_profile_observation_invalid",
+                    "cold_profile_observation_timeout"}:
+                profile_failure = "cold_profile_mismatch"
+            checks.add("coldProfile", profile.get("ok") is True, profile_failure)
+            identity_ok = identity_ok and profile.get("ok") is True
         checks.add("identity", identity_ok, "identity_not_converged")
 
         adb_value = _at(snapshot, "adb", "androidBoot", "runtime.adb")
@@ -764,20 +779,35 @@ class LiveAcceptance:
             "observations.proxyEngine",
             "components.proxy.engine",
         )
-        if not host:
+        if callable(getattr(manager, "proxy_engine_status", None)):
+            # Daemon reports are collected after the planner snapshot. Read the
+            # host counters after that report, too; an older cached sample can
+            # precede a successful probe. A failed fresh read must not fall back
+            # to stale proof or conceal a reset/generation/runtime change.
             host = self._optional_call(manager, "proxy_engine_status", budget)
-        snapshot_quarantine = _first_bool(
-            _at(snapshot, "proxyQuarantined"),
-            _at(snapshot, "components.proxy.quarantineRequired"),
-            _at(host, "quarantined"),
+        # Planner quarantine intent is distinct from the host's live state.
+        host_quarantined = (
+            _at(snapshot, "proxyQuarantined") is True
+            or host.get("quarantined") is True
+            or host.get("phase") in ("quarantine", "quarantined")
         )
-        if snapshot_quarantine is True:
-            checks.add("proxyHostQuarantine", False, "proxy_quarantined")
-        else:
-            checks.add("proxyHostQuarantine", True, "proxy_quarantined")
+        checks.add("proxyHostQuarantine", not host_quarantined, "proxy_quarantined")
 
         disabled_proof = False
-        if enabled is True:
+        if enabled is True and status.get("failurePolicy") is not None:
+            from .daemon_client import proxy_routing_ready
+            checks.add("proxyRouting", proxy_routing_ready(dict(status), dict(host)),
+                       "proxy_route_unverified")
+            # This is the last explicit diagnostic, not a fabricated continuous
+            # internet-health claim. No probe is launched by this observer.
+            report = status.get("report")
+            current_diagnostic = (isinstance(report, Mapping)
+                                  and report.get("checkId") == status.get("checkId"))
+            identifiers["proxyDiagnosticState"] = (report.get("upstreamState")
+                if current_diagnostic else "unknown")
+            identifiers["proxyDataPlaneVerified"] = bool(current_diagnostic
+                and report.get("dataPlaneVerified") is True)
+        elif enabled is True:
             report = status.get("report")
             probe = status.get("probe")
             check_id = status.get("checkId")

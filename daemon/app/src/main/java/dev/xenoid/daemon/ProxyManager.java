@@ -75,7 +75,7 @@ public final class ProxyManager {
             new HashSet<>(Arrays.asList(
                     "generation", "checkId", "structuralApplied", "dataPlaneVerified",
                     "phase", "selectedNode", "nodeCount", "nodes", "capabilities",
-                    "counters", "errorCode")));
+                    "counters", "errorCode", "failurePolicy", "failurePolicyDigest", "upstreamState")));
 
     private static final Set<String> CAPABILITY_FIELDS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
@@ -96,16 +96,24 @@ public final class ProxyManager {
 
     // Process scoped only. ProxyStateStore never persists these observations.
     private long checkId;
+    private boolean diagnosticRequested;
     private String runtimeEpoch = "";
     private Map<String, Object> lastEngineReport;
     private Map<String, Object> lastProbe;
 
     public ProxyManager(Context context) throws InitializationException {
-        try {
-            stateStore = ProxyStateStore.open(context.getApplicationContext());
-        } catch (Throwable ignored) {
-            throw new InitializationException();
-        }
+        this(openStateStore(context));
+    }
+
+    private static ProxyStateStore openStateStore(Context context) throws InitializationException {
+        try { return ProxyStateStore.open(context.getApplicationContext()); }
+        catch (Throwable ignored) { throw new InitializationException(); }
+    }
+
+    // The same encrypted owner can use its existing deterministic test backend.
+    // No production route exposes this package-private constructor.
+    ProxyManager(ProxyStateStore store) {
+        stateStore = store;
         try {
             installLoadedState(stateStore.load());
         } catch (ProxyStateStore.StateException failure) {
@@ -152,7 +160,7 @@ public final class ProxyManager {
                     "probe", null);
         }
         Desired source = current.desired;
-        return map(
+        Map<String, Object> result = map(
                 "ok", true,
                 "schemaVersion", SCHEMA_VERSION,
                 "stateReadable", true,
@@ -171,6 +179,8 @@ public final class ProxyManager {
                 "runtimeEpoch", runtimeEpoch,
                 "report", deepCopyMap(lastEngineReport),
                 "probe", deepCopyMap(lastProbe));
+        if (source != null && source.failurePolicy != null) result.put("failurePolicy", deepCopyMap(source.failurePolicy));
+        return result;
     }
 
     synchronized String initializationErrorCode() {
@@ -230,12 +240,22 @@ public final class ProxyManager {
         State current = state;
         if (current == null || quarantineInstalled) return false;
         if (!current.enabled) return true;
+        if (continuousPolicy()) return continuousReportReady(lastEngineReport);
         return current.desired != null
                 && lastEngineReport != null
                 && Boolean.TRUE.equals(lastEngineReport.get("structuralApplied"))
                 && Boolean.TRUE.equals(lastEngineReport.get("dataPlaneVerified"))
                 && "active".equals(lastEngineReport.get("phase"))
                 && androidProbeReadyLocked();
+    }
+
+    private boolean continuousPolicy() {
+        return state != null && state.desired != null && state.desired.failurePolicy != null;
+    }
+
+    private boolean continuousReportReady(Map<String, Object> report) {
+        return continuousPolicy() && ProxyFailurePolicy.routingReady(
+                state.desired.failurePolicy, state.generation, report);
     }
 
     public synchronized Map<String, Object> setSource(Map<String, Object> request)
@@ -245,8 +265,16 @@ public final class ProxyManager {
             request = new LinkedHashMap<>(request);
             request.put("ipv6Allowed", Boolean.TRUE);
         }
-        requireKeys(request, "kind", "value", "enable", "selectedNode", "udpAllowed",
+        Map<String, Object> legacyRequest = new LinkedHashMap<>(request);
+        legacyRequest.remove("failurePolicy");
+        requireKeys(legacyRequest, "kind", "value", "enable", "selectedNode", "udpAllowed",
                 "allowInsecureHttp", "ipv6Allowed");
+        Map<String, Object> failurePolicy;
+        try {
+            failurePolicy = request.containsKey("failurePolicy")
+                    ? ProxyFailurePolicy.normalize(request.get("failurePolicy"))
+                    : (state != null && state.desired != null ? state.desired.failurePolicy : null);
+        } catch (IllegalArgumentException invalid) { throw new ProxyException("invalid_request_schema"); }
         String kind = requireString(request, "kind", 16, false);
         if (!"endpoint".equals(kind) && !"uri_list".equals(kind)
                 && !"clash".equals(kind) && !"subscription".equals(kind)) {
@@ -266,7 +294,7 @@ public final class ProxyManager {
             throw new ProxyException("source_invalid");
         }
         Desired desired = new Desired(
-                kind, value, selectedNode, udpAllowed, allowInsecureHttp, ipv6Allowed);
+                kind, value, selectedNode, udpAllowed, allowInsecureHttp, ipv6Allowed, failurePolicy);
         State current = state;
         if (current != null && current.enabled == enable && desired.sameAs(current.desired)) {
             return mutationResult();
@@ -307,7 +335,7 @@ public final class ProxyManager {
         Desired current = currentState.desired;
         Desired desired = new Desired(
                 current.kind, current.value, name, current.udpAllowed,
-                current.allowInsecureHttp, current.ipv6Allowed);
+                current.allowInsecureHttp, current.ipv6Allowed, current.failurePolicy);
         if (name.equals(current.selectedNode)) return mutationResult();
         ensureQuarantineLocked();
         if (currentState.enabled) requireCheckCapacityLocked();
@@ -342,6 +370,7 @@ public final class ProxyManager {
         }
         requireCheckCapacityLocked();
         allocateCheckLocked();
+        diagnosticRequested = true;
         return map("ok", true, "generation", current.generation, "checkId", checkId);
     }
 
@@ -386,7 +415,9 @@ public final class ProxyManager {
     synchronized Map<String, Object> desiredForAgent(String instanceId, String epoch)
             throws ProxyException {
         requireCurrentRuntime(instanceId, epoch);
-        return desiredPayload();
+        Map<String, Object> desired = desiredPayload();
+        desired.put("diagnosticRequested", diagnosticRequested);
+        return desired;
     }
 
     synchronized Map<String, Object> acceptAgentReport(
@@ -401,6 +432,12 @@ public final class ProxyManager {
             if (reportedCheck != checkId) throw new ProxyException("agent_rejected");
         }
         if (state.enabled) ensureQuarantineLocked();
+        boolean claimsContinuous = clean.containsKey("failurePolicy") || clean.containsKey("failurePolicyDigest") || clean.containsKey("upstreamState");
+        if (claimsContinuous && (!continuousPolicy()
+                || !"retry_proxy".equals(clean.get("failurePolicy"))
+                || !ProxyFailurePolicy.digest(state.desired.failurePolicy).equals(clean.get("failurePolicyDigest")))) {
+            throw new ProxyException("agent_rejected");
+        }
         boolean structurallyApplied = Boolean.TRUE.equals(clean.get("structuralApplied"));
         boolean dataPlaneVerified = Boolean.TRUE.equals(clean.get("dataPlaneVerified"));
         String phase = clean.get("phase") instanceof String ? (String) clean.get("phase") : "";
@@ -418,7 +455,8 @@ public final class ProxyManager {
                 && androidProbeReadyLocked();
         boolean releaseDisabled = !state.enabled && "off".equals(phase)
                 && structurallyApplied && dataPlaneVerified;
-        if (releaseEnabled || releaseDisabled) {
+        boolean releaseContinuous = state.enabled && continuousReportReady(clean);
+        if (releaseEnabled || releaseDisabled || releaseContinuous) {
             quarantineInstalled = false;
         }
         LinkedHashMap<String, Object> observation = new LinkedHashMap<>(clean);
@@ -443,6 +481,8 @@ public final class ProxyManager {
             if (requestedCheck != checkId || checkId == 0) {
                 throw new ProxyException("agent_stale");
             }
+            if (continuousPolicy() && !diagnosticRequested) throw new ProxyException("agent_rejected");
+            if (continuousPolicy()) diagnosticRequested = false;
             expectedGeneration = state.generation;
             udpAllowed = state.desired.udpAllowed;
             ipv6Allowed = state.desired.ipv6Allowed;
@@ -739,6 +779,7 @@ public final class ProxyManager {
                 "udpAllowed", desired.udpAllowed,
                 "allowInsecureHttp", desired.allowInsecureHttp,
                 "ipv6Allowed", desired.ipv6Allowed);
+        if (desired != null && desired.failurePolicy != null) source.put("failurePolicy", deepCopyMap(desired.failurePolicy));
         return map(
                 "schemaVersion", SCHEMA_VERSION,
                 "instanceId", current.instanceId == null ? "" : current.instanceId,
@@ -809,6 +850,7 @@ public final class ProxyManager {
 
     private void allocateCheckLocked() {
         checkId++;
+        diagnosticRequested = false;
         lastProbe = null;
     }
     private State requireReadableState() throws ProxyException {
@@ -926,7 +968,7 @@ public final class ProxyManager {
         ProxyStateStore.Source source = loaded.source;
         Desired desired = source == null ? null : new Desired(
                 source.kind, source.value, source.selectedNode,
-                source.udpAllowed, source.allowInsecureHttp, source.ipv6Allowed);
+                source.udpAllowed, source.allowInsecureHttp, source.ipv6Allowed, source.failurePolicy);
         return new State(loaded.instanceId, loaded.generation, loaded.enabled, desired);
     }
     private void markUnreadable(String code) {
@@ -954,7 +996,7 @@ public final class ProxyManager {
     private static ProxyStateStore.Source toStoreSource(Desired desired) {
         return desired == null ? null : new ProxyStateStore.Source(
                 desired.kind, desired.value, desired.selectedNode,
-                desired.udpAllowed, desired.allowInsecureHttp, desired.ipv6Allowed);
+                desired.udpAllowed, desired.allowInsecureHttp, desired.ipv6Allowed, desired.failurePolicy);
     }
 
 
@@ -970,6 +1012,9 @@ public final class ProxyManager {
         copyOptionalString(report, clean, "selectedNode", MAX_SELECTED_NODE);
         copyNodeMetadata(report, clean);
         copyOptionalSafeToken(report, clean, "errorCode", 64);
+        copyOptionalSafeToken(report, clean, "failurePolicy", 32);
+        copyOptionalSafeToken(report, clean, "failurePolicyDigest", 64);
+        copyOptionalSafeToken(report, clean, "upstreamState", 16);
         copyOptionalCapabilities(report, clean);
         copyOptionalCounters(report, clean);
         return clean;
@@ -1257,16 +1302,18 @@ public final class ProxyManager {
         final boolean udpAllowed;
         final boolean allowInsecureHttp;
         final boolean ipv6Allowed;
+        final Map<String, Object> failurePolicy;
 
         Desired(
                 String kind, String value, String selectedNode, boolean udpAllowed,
-                boolean allowInsecureHttp, boolean ipv6Allowed) {
+                boolean allowInsecureHttp, boolean ipv6Allowed, Map<String, Object> failurePolicy) {
             this.kind = kind;
             this.value = value;
             this.selectedNode = selectedNode;
             this.udpAllowed = udpAllowed;
             this.allowInsecureHttp = allowInsecureHttp;
             this.ipv6Allowed = ipv6Allowed;
+            this.failurePolicy = ProxyFailurePolicy.normalize(failurePolicy);
         }
 
         boolean sameAs(Desired other) {
@@ -1276,7 +1323,8 @@ public final class ProxyManager {
                     && selectedNode.equals(other.selectedNode)
                     && udpAllowed == other.udpAllowed
                     && allowInsecureHttp == other.allowInsecureHttp
-                    && ipv6Allowed == other.ipv6Allowed;
+                    && ipv6Allowed == other.ipv6Allowed
+                    && java.util.Objects.equals(failurePolicy, other.failurePolicy);
         }
     }
 

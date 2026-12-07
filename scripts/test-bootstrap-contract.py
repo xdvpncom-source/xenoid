@@ -286,13 +286,27 @@ def delayed_transport_launches_activity_once() -> None:
             self.force_stops = 0
             self.forwards = 0
             self.client = TransportClient(clock)
+            self.owned = {
+                "Id": "1" * 64,
+                "State": {"Running": True, "Pid": 123, "StartedAt": "fixture-start"},
+            }
+
+        def _owned_container_record(
+            self, *, timeout: float | None = None
+        ) -> tuple[dict[str, Any], None]:
+            require(timeout is not None and 0 < timeout <= 30, "ownership escaped transport deadline")
+            return self.owned, None
 
         def daemon_client(self, timeout: float = 10.0) -> TransportClient:
             del timeout
             return self.client
 
-        def forward_daemon_port(self, timeout: float | None = None) -> dict[str, Any]:
+        def forward_daemon_port(
+            self, timeout: float | None = None, *,
+            expected_runtime: tuple[str, int, str] | None = None,
+        ) -> dict[str, Any]:
             require(timeout is not None and timeout <= 30, "forward escaped transport deadline")
+            require(expected_runtime == ("1" * 64, 123, "fixture-start"), "forward lost its runtime binding")
             self.forwards += 1
             return {"ok": True}
 
@@ -304,7 +318,10 @@ def delayed_transport_launches_activity_once() -> None:
             return {"ok": True}
 
         def adb(self, args: list[str], timeout: float = 0) -> dict[str, Any]:
-            del args, timeout
+            require(0 < timeout <= 30, "ADB escaped transport deadline")
+            if args == ["get-state"]:
+                return {"ok": True, "stdout": "device\n"}
+            require(args == ["shell", "am", "force-stop", "dev.xenoid.daemon"], "unexpected ADB action")
             self.force_stops += 1
             return {"ok": True}
 
@@ -336,12 +353,15 @@ def stale_rootd_record_survives_pid_reuse_safely() -> None:
             deadline: float | None = None,
         ) -> str | None:
             del limit, deadline
-            if args == ["test", "-e", backend._ROOTD_PROCESS_RECORD]:
-                return ""
+            if args == ["sh", "-c", f"if [ -e {backend._ROOTD_PROCESS_RECORD} ] || [ -L {backend._ROOTD_PROCESS_RECORD} ]; "
+                        "then printf present; else printf absent; fi"]:
+                return "present"
             if args == ["cat", backend._ROOTD_PROCESS_RECORD]:
                 return record
             if args == ["cat", f"/proc/{recorded_pid}/stat"]:
-                return f"{recorded_pid} (unrelated) S " + "0 " * 40
+                fields = ["0"] * 40
+                fields[18] = "54321"
+                return f"{recorded_pid} (unrelated) S " + " ".join(fields)
             return None
 
         def _rootd_stat(
@@ -864,6 +884,7 @@ def outer_deadline() -> None:
 def regeneration_restart_receipt_precedes_reboot() -> None:
     probe = object.__new__(backend.RuntimeManager)
     probe.lease = SimpleNamespace(rootd_port=42870)
+    probe.cfg = SimpleNamespace(cold_profile=None)
     client = SimpleNamespace(
         read_private_token=lambda force, timeout: TOKEN,
         health=lambda timeout: {"ok": True},
@@ -871,14 +892,36 @@ def regeneration_restart_receipt_precedes_reboot() -> None:
     probe.daemon_client = lambda timeout: client
     probe.ensure_rootd_root = lambda timeout, daemon: {"ok": True}
     commands: list[str] = []
+    keystore_pid = "101"
+    netd_pid = "303"
 
     def rootd_exec(command: str, token: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal keystore_pid, netd_pid
         commands.append(command)
+        if "setprop ctl.stop netd" in command:
+            netd_pid="404"
+            return {"ok":True,"exitCode":0,"stdout":json.dumps({"ok":True,"op":"cellular-init","ifname":"rmnet_data0","controlRules":3})}
+        if command == "/system/bin/xenoid-netctl cellular-ready":
+            return {"ok":True,"exitCode":0,"stdout":json.dumps({"ok":True,"op":"cellular-init","ifname":"rmnet_data0","controlRules":3})}
+        if command == "setprop ctl.restart keystore2":
+            keystore_pid = "202"
+        if command.startswith("service check "):
+            return {"ok": True, "exitCode": 0, "stdout": "Service " + command[len("service check "):] + ": found"}
+        if command == "service call android.security.maintenance 5 i32 0":
+            return {"ok": True, "exitCode": 0, "stdout": "Result: Parcel(00000000 00000001   '........')"}
         return {"ok": True, "exitCode": 0}
 
+    def quarantine(*, deadline: float) -> dict[str, Any]:
+        commands.append("owned-network-quarantine")
+        require(deadline > time.monotonic(), "quarantine lost the parent deadline")
+        return {"ok": True, "notPrepared": False}
+
+    probe.quarantine_proxy_for_lifecycle = quarantine
     probe._rootd_exec = rootd_exec
     probe._rootd_output = lambda args, **kwargs: (
-        "running" if args[-1] == "init.svc.keystore2" else "1"
+        keystore_pid if args == ["pidof", "keystore2"]
+        else netd_pid if args == ["pidof", "netd"]
+        else "running" if args[-1] in {"init.svc.keystore2","init.svc.netd"} else "1"
     )
     probe.reconcile_bootstrap = lambda timeout: {"controlReady": True}
     probe.reconcile_proxy_desired = lambda: {"ok": True}
@@ -893,12 +936,57 @@ def regeneration_restart_receipt_precedes_reboot() -> None:
     reboot = commands[0]
     ssaid_delete = reboot.index("settings_ssaid.xml")
     receipt_write = reboot.index("printf '%s\\n'")
-    ril_restart = reboot.index("ctl.restart vendor.ril-daemon")
-    zygote_restart = reboot.index("ctl.restart zygote")
+    zygote_stop = reboot.index("ctl.stop zygote")
     require(
-        ssaid_delete < receipt_write < ril_restart < zygote_restart,
+        ssaid_delete < receipt_write < zygote_stop,
         "receipt is not durably ordered before the restart",
     )
+    stopped = next(i for i, command in enumerate(commands) if 'getprop init.svc.zygote' in command)
+    keystore = commands.index("setprop ctl.restart keystore2")
+    netd = next(i for i,command in enumerate(commands) if "setprop ctl.stop netd" in command)
+    probe_state = commands.index("service call android.security.maintenance 5 i32 0")
+    start = commands.index("setprop ctl.restart vendor.ril-daemon;setprop ctl.start zygote")
+    quarantine_index = commands.index("owned-network-quarantine")
+    cellular_ready = commands.index("/system/bin/xenoid-netctl cellular-ready")
+    require(stopped < netd < quarantine_index < cellular_ready < keystore < probe_state < start,
+            "owned network lease and cellular control are not ready before framework restart")
+    require(commands.count("owned-network-quarantine") == 1 and
+            commands.count("/system/bin/xenoid-netctl cellular-ready") == 1,
+            "network verification was repeated or skipped")
+    require(commands.count("setprop ctl.restart keystore2") == 1, "keystore restarted after framework")
+
+    # These are neutral rootd/lease boundaries around the real soft_reboot
+    # implementation. Failure must keep keystore and the framework stopped.
+    for unavailable in ({"ok": False}, {"ok": True, "notPrepared": True}):
+        commands.clear(); keystore_pid = "101"; netd_pid = "303"
+        probe.quarantine_proxy_for_lifecycle = lambda *, deadline: unavailable
+        failed = probe.soft_reboot(timeout=10, require_health=False,
+                                   reset_ssaid=True, restart_receipt=receipt)
+        require(failed.get("ok") is False and
+                failed.get("code") == "soft_reboot_network_quarantine_failed",
+                "unverified network lease was accepted")
+        require("/system/bin/xenoid-netctl cellular-ready" not in commands and
+                "setprop ctl.restart keystore2" not in commands and
+                "setprop ctl.restart vendor.ril-daemon;setprop ctl.start zygote" not in commands,
+                "framework advanced after unverified network lease")
+
+    commands.clear(); keystore_pid = "101"; netd_pid = "303"
+    probe.quarantine_proxy_for_lifecycle = quarantine
+    def invalid_control(command: str, token: str, **kwargs: Any) -> dict[str, Any]:
+        if command == "/system/bin/xenoid-netctl cellular-ready":
+            commands.append(command)
+            return {"ok": True, "exitCode": 0, "stdout": json.dumps(
+                {"ok": True, "op": "cellular-init", "ifname": "rmnet_data0", "controlRules": 1})}
+        return rootd_exec(command, token, **kwargs)
+    probe._rootd_exec = invalid_control
+    failed = probe.soft_reboot(timeout=10, require_health=False,
+                               reset_ssaid=True, restart_receipt=receipt)
+    require(failed.get("ok") is False and
+            failed.get("code") == "soft_reboot_netd_control_unverified",
+            "incomplete cellular control rules were accepted")
+    require("setprop ctl.restart keystore2" not in commands and
+            "setprop ctl.restart vendor.ril-daemon;setprop ctl.start zygote" not in commands,
+            "framework advanced after incomplete cellular control")
 
 
 

@@ -813,7 +813,7 @@ final class RootHelper {
     static Map<String,Object> profileStatus() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper status || echo profile-helper-missing"); }
     static Map<String,Object> profileEnv() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper env || echo profile-helper-missing"); }
     static Map<String,Object> profileDump() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper dump || cat /data/local/tmp/xenoid-profile/effective.json 2>/dev/null || true"); }
-    static Map<String,Object> installApk(String path) { return exec("pm install -r " + shellQuote(path)); }
+    static Map<String,Object> installApk(String path) { return exec("pm install -r -i com.android.vending " + shellQuote(path)); }
     static Map<String,Object> uninstallPackage(String pkg) { return exec("pm uninstall " + shellQuote(pkg)); }
     static Map<String,Object> launchComponent(String component) { return exec("am start -n " + shellQuote(component)); }
     static String shellQuote(String s) { return "'" + s.replace("'", "'\\''") + "'"; }

@@ -65,6 +65,215 @@ public final class ProxyStateStoreTest {
         }
     }
 
+    private static ProxyStateStore.Source withFailurePolicy() {
+        Map<String, Object> policy = new LinkedHashMap<>();
+        policy.put("schema", ProxyFailurePolicy.SCHEMA);
+        policy.put("mode", "retry_proxy");
+        policy.put("retry_delays_seconds", Arrays.asList(5L, 15L, 2147483647L));
+        return new ProxyStateStore.Source(FIRST.kind, FIRST.value, FIRST.selectedNode,
+                FIRST.udpAllowed, FIRST.allowInsecureHttp, FIRST.ipv6Allowed, policy);
+    }
+
+    @Test
+    public void policyUsesExistingEncryptedTransactionAndSurvivesRestart() throws Exception {
+        Fixture fixture = configuredFixture();
+        assertNull(fixture.restart().load().source.failurePolicy);
+        ProxyStateStore.Source selected = withFailurePolicy();
+        assertState(fixture.store.update(INSTANCE, true, selected), 2, true, selected);
+        ProxyStateStore.LoadedState reloaded = fixture.restart().load();
+        assertState(reloaded, 2, true, selected);
+        assertEquals(selected.failurePolicy, reloaded.source.failurePolicy);
+        assertEquals(FIRST.value, reloaded.source.value);
+        assertEquals(FIRST.udpAllowed, reloaded.source.udpAllowed);
+        assertEquals(FIRST.ipv6Allowed, reloaded.source.ipv6Allowed);
+        assertEquals(ProxyFailurePolicy.digest(selected.failurePolicy),
+                ProxyFailurePolicy.digest(reloaded.source.failurePolicy));
+    }
+
+    @Test
+    public void policyUpdateResumesAtEveryExistingFilesystemBoundary() throws Exception {
+        Fixture base = configuredFixture();
+        ProxyStateStore.Source selected = withFailurePolicy();
+        Fixture successful = new Fixture(base.fs.copy(), base.keys.copy());
+        successful.fs.resetBoundaries();
+        successful.store.update(INSTANCE, true, selected);
+        int boundaries = successful.fs.boundaries.size();
+        assertTrue(boundaries >= 20);
+        for (int ordinal = 1; ordinal <= boundaries; ordinal++) {
+            Fixture interrupted = new Fixture(base.fs.copy(), base.keys.copy());
+            interrupted.fs.resetBoundaries(); interrupted.fs.failBoundary = ordinal;
+            try { interrupted.store.update(INSTANCE, true, selected); fail("not interrupted"); }
+            catch (ProxyStateStore.StateException expected) { }
+            interrupted.fs.failBoundary = -1;
+            ProxyStateStore.LoadedState loaded = interrupted.restart().load();
+            if (loaded.generation == 1) assertState(loaded, 1, true, FIRST);
+            else assertState(loaded, 2, true, selected);
+            assertFalse(interrupted.fs.exists(interrupted.pendingFile()));
+        }
+    }
+
+    private static Map<String, Object> continuousReport(ProxyManager manager, String code) {
+        Map<String, Object> status = manager.status();
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("generation", status.get("generation"));
+        report.put("checkId", status.get("checkId"));
+        report.put("phase", "active"); report.put("structuralApplied", true);
+        report.put("dataPlaneVerified", false); report.put("failurePolicy", "retry_proxy");
+        report.put("failurePolicyDigest", ProxyFailurePolicy.digest(withFailurePolicy().failurePolicy));
+        report.put("upstreamState", "unknown");
+        if (!code.isEmpty()) report.put("errorCode", code);
+        return report;
+    }
+
+    @Test
+    public void retainedLkgDiagnosticsKeepActualManagerReadyWithoutInternetProof() throws Exception {
+        java.io.InputStream stream = getClass().getResourceAsStream("/proxy-retained-lkg.json");
+        assertNotNull(stream);
+        Map<String, Object> fixtureData;
+        try { fixtureData = ProxyManager.parseObject(new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8), 65536); }
+        finally { stream.close(); }
+        Map<String, Object> policy = ProxyFailurePolicy.normalize(fixtureData.get("failure_policy"));
+        Fixture fixture = configuredFixture();
+        fixture.store.update(INSTANCE, true, new ProxyStateStore.Source(FIRST.kind, FIRST.value,
+                FIRST.selectedNode, FIRST.udpAllowed, FIRST.allowInsecureHttp, FIRST.ipv6Allowed, policy));
+        ProxyManager manager = new ProxyManager(fixture.store);
+        String epoch = String.join("", Collections.nCopies(64, "a"));
+        manager.bindRuntime(INSTANCE, epoch);
+        Map<String, Object> last = null;
+        for (Object item : (List<?>) fixtureData.get("reports")) {
+            Map<?, ?> row = (Map<?, ?>) item;
+            @SuppressWarnings("unchecked") Map<String, Object> report = new LinkedHashMap<>((Map<String, Object>) row.get("report"));
+            report.put("generation", manager.status().get("generation"));
+            report.put("checkId", manager.status().get("checkId"));
+            manager.acceptAgentReport(INSTANCE, epoch, report, 1L);
+            assertTrue(manager.healthReady());
+            assertEquals(false, manager.status().get("quarantined"));
+            assertNull(manager.status().get("probe")); last = report;
+        }
+        assertNotNull(last); last.put("errorCode", "agent_channel_auth_failed");
+        manager.acceptAgentReport(INSTANCE, epoch, last, 2L);
+        assertFalse(manager.healthReady()); assertEquals(true, manager.status().get("quarantined"));
+        manager.close();
+    }
+
+    @Test
+    public void manualCheckIsExplicitAndDoesNotRevokeExistingStructuralReadiness() throws Exception {
+        Fixture fixture = configuredFixture(); fixture.store.update(INSTANCE, true, withFailurePolicy());
+        ProxyManager manager = new ProxyManager(fixture.store);
+        String epoch = String.join("", Collections.nCopies(64, "a")); manager.bindRuntime(INSTANCE, epoch);
+        manager.acceptAgentReport(INSTANCE, epoch, continuousReport(manager, ""), 1L);
+        assertEquals(false, manager.desiredForAgent(INSTANCE, epoch).get("diagnosticRequested"));
+        Map<String, Object> request = new LinkedHashMap<>(); request.put("checkId", manager.status().get("checkId"));
+        try { manager.runAndroidProbe(INSTANCE, epoch, request); fail("automatic probe allowed"); }
+        catch (ProxyManager.ProxyException expected) { assertEquals("agent_rejected", expected.code); }
+        manager.check(Collections.emptyMap());
+        assertEquals(true, manager.desiredForAgent(INSTANCE, epoch).get("diagnosticRequested"));
+        assertTrue(manager.healthReady()); assertEquals(false, manager.status().get("quarantined"));
+        manager.close();
+    }
+
+    @Test
+    public void unprovenManualProbeDoesNotRevokeOwnedRoutingOrClaimInternet() throws Exception {
+        Fixture fixture = configuredFixture(); fixture.store.update(INSTANCE, true, withFailurePolicy());
+        ProxyManager manager = new ProxyManager(fixture.store);
+        String epoch = String.join("", Collections.nCopies(64, "a")); manager.bindRuntime(INSTANCE, epoch);
+        manager.acceptAgentReport(INSTANCE, epoch, continuousReport(manager, ""), 1L);
+        manager.check(Collections.emptyMap());
+        manager.acceptAgentReport(INSTANCE, epoch, continuousReport(manager, "probe_path_unverified"), 2L);
+        assertTrue(manager.healthReady()); assertEquals(false, manager.status().get("quarantined"));
+        Map<?, ?> report = (Map<?, ?>) manager.status().get("report");
+        assertEquals("unknown", report.get("upstreamState")); assertEquals(false, report.get("dataPlaneVerified"));
+        manager.acceptAgentReport(INSTANCE, epoch, continuousReport(manager, "data_plane_unverified"), 3L);
+        assertFalse(manager.healthReady()); assertEquals(true, manager.status().get("quarantined"));
+        manager.close();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> encryptedChannelCall(ProxyAgentChannel channel,
+            Map<String, Object> bootstrap, String epoch, long sequence, String operation,
+            Map<String, Object> body) throws Exception {
+        String session = "0123456789abcdef0123456789abcdef";
+        String requestId = String.format(java.util.Locale.ROOT, "%032x", sequence);
+        byte[] master = Base64.getDecoder().decode((String) bootstrap.get("masterKey"));
+        java.lang.reflect.Method derive = ProxyAgentChannel.class.getDeclaredMethod(
+                "deriveDirectionKey", byte[].class, String.class, String.class, byte[].class);
+        derive.setAccessible(true);
+        byte[] c2s = (byte[]) derive.invoke(null, master, INSTANCE, epoch,
+                "xenoid-proxy-agent/c2s".getBytes(StandardCharsets.UTF_8));
+        byte[] s2c = (byte[]) derive.invoke(null, master, INSTANCE, epoch,
+                "xenoid-proxy-agent/s2c".getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> inner = new LinkedHashMap<>(); inner.put("operation", operation);
+        inner.put("timestamp", System.currentTimeMillis() / 1000L); inner.put("body", body);
+        java.lang.reflect.Method seal = ProxyAgentChannel.class.getDeclaredMethod("seal",
+                byte[].class, String.class, String.class, String.class, String.class,
+                long.class, String.class, int.class, byte[].class);
+        java.lang.reflect.Method open = ProxyAgentChannel.class.getDeclaredMethod("open",
+                byte[].class, String.class, String.class, String.class, String.class,
+                long.class, String.class, int.class, byte[].class);
+        seal.setAccessible(true); open.setAccessible(true);
+        byte[] encrypted = (byte[]) seal.invoke(null, c2s, "c2s", INSTANCE, epoch, session,
+                sequence, requestId, 0, ProxyAgentChannel.canonicalJson(inner).getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> envelope = new LinkedHashMap<>(); envelope.put("version", 1L);
+        envelope.put("instanceId", INSTANCE); envelope.put("runtimeEpoch", epoch);
+        envelope.put("session", session); envelope.put("seq", sequence);
+        envelope.put("requestId", requestId); envelope.put("ciphertext", Base64.getEncoder().encodeToString(encrypted));
+        Map<String, Object> response = channel.handle(envelope);
+        assertEquals(200, response.get("status"));
+        byte[] plaintext = (byte[]) open.invoke(null, s2c, "s2c", INSTANCE, epoch, session,
+                sequence, requestId, 200, Base64.getDecoder().decode((String) response.get("ciphertext")));
+        Map<String, Object> decoded = ProxyManager.parseObject(new String(plaintext, StandardCharsets.UTF_8), 65536);
+        assertEquals(true, decoded.get("ok"));
+        Arrays.fill(master, (byte) 0); Arrays.fill(c2s, (byte) 0); Arrays.fill(s2c, (byte) 0);
+        Arrays.fill(encrypted, (byte) 0); Arrays.fill(plaintext, (byte) 0);
+        return (Map<String, Object>) decoded.get("body");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void encryptedChannelDesiredAndReportCleanupPreserveImmutablePolicy() throws Exception {
+        Fixture fixture = configuredFixture(); fixture.store.update(INSTANCE, true, withFailurePolicy());
+        ProxyManager manager = new ProxyManager(fixture.store); ProxyAgentChannel channel = new ProxyAgentChannel(manager);
+        String epoch = String.join("", Collections.nCopies(64, "a"));
+        Map<String, Object> request = new LinkedHashMap<>(); request.put("instanceId", INSTANCE); request.put("runtimeEpoch", epoch);
+        Map<String, Object> bootstrap = channel.bootstrap(request);
+        assertTrue(channel.authorizedAgentToken((String) bootstrap.get("agentToken")));
+        assertFalse(channel.authorizedAgentToken("invalid"));
+        Map<String, Object> desired = encryptedChannelCall(channel, bootstrap, epoch, 1L, "desired", new LinkedHashMap<>());
+        Map<String, Object> policy = (Map<String, Object>) ((Map<String, Object>) desired.get("source")).get("failurePolicy");
+        assertEquals(withFailurePolicy().failurePolicy, ProxyFailurePolicy.normalize(policy));
+        encryptedChannelCall(channel, bootstrap, epoch, 2L, "report", continuousReport(manager, ""));
+        assertTrue(manager.healthReady());
+        Map<String, Object> again = encryptedChannelCall(channel, bootstrap, epoch, 3L, "desired", new LinkedHashMap<>());
+        assertEquals(withFailurePolicy().failurePolicy,
+                ProxyFailurePolicy.normalize(((Map<String, Object>) again.get("source")).get("failurePolicy")));
+        assertEquals(withFailurePolicy().failurePolicy, fixture.restart().load().source.failurePolicy);
+        manager.close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void administratorResponsesCannotMutateTheAuthoritativePolicy() throws Exception {
+        Fixture fixture = configuredFixture(); fixture.store.update(INSTANCE, true, withFailurePolicy());
+        ProxyManager manager = new ProxyManager(fixture.store);
+        Map<String, Object> statusPolicy = (Map<String, Object>) manager.status().get("failurePolicy");
+        ((List<Object>) statusPolicy.get("retry_delays_seconds")).clear(); statusPolicy.clear();
+        Map<String, Object> source = (Map<String, Object>) manager.exportDesired().get("source");
+        Map<String, Object> exportedPolicy = (Map<String, Object>) source.get("failurePolicy");
+        ((List<Object>) exportedPolicy.get("retry_delays_seconds")).clear(); exportedPolicy.clear();
+        assertEquals(withFailurePolicy().failurePolicy, manager.status().get("failurePolicy"));
+        assertEquals(withFailurePolicy().failurePolicy, fixture.restart().load().source.failurePolicy);
+        manager.close();
+    }
+
+    @Test
+    public void reportCannotEnableContinuousModeWithoutOwnedDesiredPolicy() throws Exception {
+        Fixture fixture = configuredFixture(); ProxyManager manager = new ProxyManager(fixture.store);
+        String epoch = String.join("", Collections.nCopies(64, "a")); manager.bindRuntime(INSTANCE, epoch);
+        try { manager.acceptAgentReport(INSTANCE, epoch, continuousReport(manager, ""), 1L); fail("report-only opt in"); }
+        catch (ProxyManager.ProxyException expected) { assertEquals("agent_rejected", expected.code); }
+        assertFalse(manager.healthReady()); manager.close();
+    }
+
     @Test
     public void acceptsAndroidNoBackupDirectoryMode() throws Exception {
         Fixture fixture = new Fixture();

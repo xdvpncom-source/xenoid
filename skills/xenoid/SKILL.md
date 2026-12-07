@@ -134,7 +134,7 @@ Location selects the device's country profile (locale, timezone, USIM, carrier, 
 
 ## Global proxy recovery
 
-Proxy desired state uses an app-private v2 transaction store and independent AES-256-GCM key, never the KeyMint keybox. Every lifecycle mutation quarantines first and releases only after an exact generation/runtime data-plane proof.
+Proxy desired state uses an app-private v2 transaction store and independent AES-256-GCM key, never the KeyMint keybox. Legacy policies require an exact generation/runtime data-plane proof. The optional versioned `retry_proxy` failure policy instead proves owned local routing independently of external reachability: provider failure preserves the enabled transparent proxy and reports unknown/retrying without direct fallback. `proxy status --check` remains an optional diagnostic and cannot quarantine a structurally valid route. Never treat the last diagnostic result as continuous internet monitoring; ownership, source and runtime failures remain guarded.
 
 If status reports unreadable state, never treat it as disabled. Recover by authenticated `proxy import FILE`, or explicitly run:
 

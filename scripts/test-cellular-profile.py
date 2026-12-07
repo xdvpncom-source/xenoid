@@ -66,7 +66,7 @@ def test_supported_countries_and_normalization() -> None:
     expect("location_country_invalid", lambda: normalize_country("1S"))
     expect("location_country_unsupported", lambda: normalize_country("ZZ"))
     expect("location_country_unsupported", lambda: normalize_country("CN"))
-    require(DEFAULT_COUNTRY == "SG")
+    require(DEFAULT_COUNTRY == "US")
 
 
 def test_profile_invariants_all_countries() -> None:
@@ -117,7 +117,7 @@ def test_msisdn_templates_match_frozen_patterns() -> None:
 
 def _pending_store(directory: str, country: str = "SG") -> LocationStateStore:
     store = LocationStateStore(Path(directory))
-    store.ensure(INSTANCE)
+    store.ensure(INSTANCE, country=country)
     store.set_desired(country)
     return store
 
@@ -181,14 +181,14 @@ def _master_seed_for_carrier(country: str, carrier_name: str) -> bytes:
     raise AssertionError(carrier_name)
 
 
-def test_first_boot_creates_sg_pending() -> None:
+def test_first_boot_uses_us_and_preserves_existing_profiles() -> None:
     with tempfile.TemporaryDirectory() as directory:
         store = LocationStateStore(Path(directory))
         state, created = store.ensure(INSTANCE)
         require(created)
-        require(state["desiredCountry"] == "SG")
+        require(state["desiredCountry"] == "US")
         require(state["active"] is None and state["pending"] is None)
-        require(sorted(state["profiles"]) == ["SG"])
+        require(sorted(state["profiles"]) == ["US"])
         mode = stat.S_IMODE(store.path.stat().st_mode)
         require(mode == 0o600)
         loaded, again = store.ensure(INSTANCE)
@@ -199,6 +199,19 @@ def test_first_boot_creates_sg_pending() -> None:
         require(state["pending"]["phase"] == "new")
         same, unchanged = store.set_desired("SG")
         require(not unchanged and same["pending"]["phase"] == "new")
+
+    # The default applies only to a new store. Loading any existing active
+    # country, including legacy SG/US profiles, must not rotate it or rewrite
+    # its private state even if the caller supplies the new default explicitly.
+    for country in dataset_countries():
+        with tempfile.TemporaryDirectory() as directory:
+            store = _seeded_active_store(directory, country, b"p" * 32)
+            before = store.path.read_bytes()
+            original = store.load()
+            loaded, created = store.ensure(INSTANCE)
+            explicit, recreated = store.ensure(INSTANCE, country="US")
+            require(not created and not recreated and loaded == explicit == original)
+            require(store.path.read_bytes() == before)
 
 
 def test_crash_safe_recreate_exactly_once() -> None:
@@ -271,7 +284,8 @@ def test_rotation_and_cached_restore() -> None:
         require(state["profiles"]["US"]["profile"] == generate_cellular_profile(
             "US", __import__("hmac").new(
                 base64.b64decode(state["masterSeed"]),
-                b"xenoid-location-profile/v1:US", __import__("hashlib").sha256).digest()))
+                b"xenoid-location-profile/v1:US", __import__("hashlib").sha256).digest(),
+            msisdn_generation_version=2))
 
 
 def test_sim_epoch_rotation_renews_same_country() -> None:
@@ -281,15 +295,16 @@ def test_sim_epoch_rotation_renews_same_country() -> None:
         store.arm_restart()
         store.mark_restarted(EPOCH_2)
         store.promote(EPOCH_2)
-        # Derive and cache US before any rotation: legacy epochless formula.
+        # Derive and cache US before rotation: epochless seed and current v2 MSISDN.
         state, _ = store.set_desired("US")
-        us_legacy = state["profiles"]["US"]["profile"]
+        us_initial = state["profiles"]["US"]["profile"]
         import hashlib
         import hmac
-        require(us_legacy == generate_cellular_profile(
+        require(us_initial == generate_cellular_profile(
             "US", hmac.new(
                 base64.b64decode(state["masterSeed"]),
-                b"xenoid-location-profile/v1:US", hashlib.sha256).digest()))
+                b"xenoid-location-profile/v1:US", hashlib.sha256).digest(),
+            msisdn_generation_version=2))
         store.set_desired("SG")
         before = store.load()
         sg_profile = before["profiles"]["SG"]["profile"]
@@ -317,7 +332,7 @@ def test_sim_epoch_rotation_renews_same_country() -> None:
         # Same-epoch restore across a country round trip; US re-derived.
         store.set_desired("US")
         us_rotated = store.load()["profiles"]["US"]["profile"]
-        require(us_rotated["sim"]["imsi"] != us_legacy["sim"]["imsi"])
+        require(us_rotated["sim"]["imsi"] != us_initial["sim"]["imsi"])
         store.set_desired("SG")
         require(store.load()["profiles"]["SG"]["profile"]["sim"]["imsi"]
                 == new_profile["sim"]["imsi"])
@@ -553,7 +568,7 @@ def main() -> int:
     test_profile_invariants_all_countries()
     test_msisdn_templates_match_frozen_patterns()
     test_earfcn_band_roundtrip_matches_aosp_bridge()
-    test_first_boot_creates_sg_pending()
+    test_first_boot_uses_us_and_preserves_existing_profiles()
     test_crash_safe_recreate_exactly_once()
     test_rotation_and_cached_restore()
     test_sim_epoch_rotation_renews_same_country()

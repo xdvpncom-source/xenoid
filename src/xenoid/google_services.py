@@ -21,6 +21,7 @@ import unicodedata
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -44,6 +45,7 @@ PROVIDER_MINDTHEGAPPS = "mindthegapps"
 PROVIDER_MICROG = "microg"
 MINDTHEGAPPS_RELEASE = "MindTheGapps-13.0.0-arm64-20231025_200931"
 MICROG_PLAY_RELEASE = "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0"
+MICROG_BLUEJAY_RELEASE = MICROG_PLAY_RELEASE + "-bluejay"
 INTEGRATION_REVISION = 1
 INTEGRATION_REVISION_V2 = 2
 
@@ -102,7 +104,15 @@ _RELEASE_REGISTRY: dict[str, dict[str, str]] = {
         "metadataSha256": "f21706e7152c480239b569b353a87a8ff2869d0e368e9e317d0c4eb8b41dd656",
         "availability": AVAILABILITY_PRODUCTION,
     },
+    MICROG_BLUEJAY_RELEASE: {
+        "provider": PROVIDER_MICROG,
+        "metadata": "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0-bluejay.json",
+        "metadataSha256": "26af903266f861ca2335e0c87991996495d398d1ceac6829484d15dc82acce69",
+        "availability": AVAILABILITY_PRODUCTION,
+    },
 }
+
+_MICROG_TARGET_PRODUCTS = {MICROG_PLAY_RELEASE: "raven", MICROG_BLUEJAY_RELEASE: "bluejay"}
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _TRANSACTION = re.compile(r"^[0-9a-f]{32}$")
@@ -468,7 +478,7 @@ def _validate_release_metadata_v2(value: Mapping[str, Any], release: str) -> Map
         value["provider"] != PROVIDER_MICROG
         or value["release"] != release
         or value["integrationRevision"] != INTEGRATION_REVISION_V2
-        or release != MICROG_PLAY_RELEASE
+        or release not in _MICROG_TARGET_PRODUCTS
     ):
         raise GoogleServicesError("google_services_spec_mismatch", "unsupported Google services release metadata")
     android = _require_exact_keys(
@@ -480,7 +490,7 @@ def _validate_release_metadata_v2(value: Mapping[str, Any], release: str) -> Map
         or android["api"] != 33
         or android["archiveArch"] != "arm64"
         or android["runtimeAbis"] != ["arm64-v8a"]
-        or android["targetProduct"] != "raven"
+        or android["targetProduct"] != _MICROG_TARGET_PRODUCTS[release]
         or android["partitionAliases"] != {"/product": "/system/product", "/system_ext": "/system/system_ext"}
         or android["setupWizardMode"] != "UNCHANGED"
     ):
@@ -1691,10 +1701,18 @@ def _validate_microg_apk(
         _validate_microg_maps_payload(apk_path)
 
 
-def import_microg(project_root: Path, source_gmscore: Path, source_gsfproxy: Path) -> dict[str, Any]:
+def import_microg(
+    project_root: Path,
+    source_gmscore: Path,
+    source_gsfproxy: Path,
+    *,
+    release: str = MICROG_PLAY_RELEASE,
+) -> dict[str, Any]:
     if source_gmscore.name != MICROG_GMSCORE_BASENAME or source_gsfproxy.name != MICROG_GSFPROXY_BASENAME:
         raise GoogleServicesError("google_services_asset_invalid", "Google services import filenames do not match the pinned release")
-    spec = load_release_spec(project_root, MICROG_PLAY_RELEASE)
+    if release not in _MICROG_TARGET_PRODUCTS:
+        raise GoogleServicesError("google_services_spec_mismatch", "unsupported microG import release")
+    spec = load_release_spec(project_root, release)
     source_spec = load_release_spec(project_root, MINDTHEGAPPS_RELEASE)
     quick_validate_assets(project_root, source_spec)
     parent = project_root / ".xenoid" / "artifacts" / "google-services"
@@ -2006,6 +2024,7 @@ def ensure_google_services_assets(
                     project_root,
                     gmscore_path,
                     gsfproxy_path,
+                    release=spec.release,
                 )
                 downloaded = True
             quick_validate_assets(project_root, spec)
@@ -2022,6 +2041,61 @@ def ensure_google_services_assets(
             fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
         finally:
             os.close(lock_descriptor)
+
+
+def parse_google_resource_args(arguments: Any) -> dict[str, int]:
+    """Validate the three resource-only Docker options without changing argv.
+
+    Returns the corresponding Docker HostConfig fields for exact live checks.
+    Zero retains Docker's unlimited/default meaning; memory-swap also accepts
+    -1 (unlimited). Resource values must be exactly representable by Docker's
+    signed 64-bit byte/nanocpu fields. Other command customization is rejected.
+    """
+    def invalid() -> None:
+        raise GoogleServicesError(
+            "google_services_container_customization_unsupported",
+            "Google services accepts only valid --cpus, --memory and --memory-swap resource options",
+        )
+
+    if not isinstance(arguments, (list, tuple)) or any(not isinstance(item, str) for item in arguments):
+        invalid()
+    names = {"--cpus": "NanoCpus", "--memory": "Memory", "--memory-swap": "MemorySwap"}
+    result: dict[str, int] = {}
+    index = 0
+    while index < len(arguments):
+        option, separator, value = arguments[index].partition("=")
+        if option not in names or names[option] in result:
+            invalid()
+        if not separator:
+            index += 1
+            if index >= len(arguments):
+                invalid()
+            value = arguments[index]
+        if not value or len(value) > 128:
+            invalid()
+        if option == "--cpus":
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value, re.ASCII) is None:
+                invalid()
+            amount = Fraction(value) * 1_000_000_000
+        elif option == "--memory-swap" and value == "-1":
+            amount = Fraction(-1)
+        else:
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([kmgtp](?:b)?|b)?", value,
+                                 re.IGNORECASE | re.ASCII)
+            if match is None:
+                invalid()
+            suffix = (match[2] or "").lower()
+            power = "kmgtp".index(suffix[0]) + 1 if suffix and suffix[0] in "kmgtp" else 0
+            amount = Fraction(match[1]) * 1024**power
+        if amount.denominator != 1 or not -1 <= amount.numerator <= 2**63 - 1:
+            invalid()
+        result[names[option]] = amount.numerator
+        index += 1
+    if "MemorySwap" in result:
+        memory, swap = result.get("Memory", 0), result["MemorySwap"]
+        if memory <= 0 or (swap > 0 and swap < memory):
+            invalid()
+    return result
 
 
 def resolve_google_runtime_spec(
@@ -2044,12 +2118,23 @@ def resolve_google_runtime_spec(
         )
     if not cfg.auto_build_runtime_image:
         raise GoogleServicesError("google_services_auto_build_required", "Google services requires auto_build_runtime_image=true")
-    if cfg.extra_docker_args:
-        raise GoogleServicesError(
-            "google_services_container_customization_unsupported",
-            "Google services requires an unmodified managed container command",
-        )
+    parse_google_resource_args(cfg.extra_docker_args)
     spec = load_release_spec(context.project_root, release)
+    selected_profile = getattr(cfg, "cold_profile", None)
+    product = "raven"
+    if selected_profile is not None:
+        from .cold_profile import normalize_cold_profile
+
+        try:
+            normalized = normalize_cold_profile(selected_profile)
+            product = str(normalized["build"]["product"])
+        except (ValueError, TypeError, KeyError) as exc:
+            raise GoogleServicesError("google_services_spec_mismatch", "invalid Google services cold profile") from exc
+    if spec.android["targetProduct"] != product:
+        raise GoogleServicesError(
+            "google_services_spec_mismatch",
+            "Google services release requires a matching explicit device profile; existing data is not migrated",
+        )
     if require_assets:
         quick_validate_assets(context.project_root, spec)
     return spec

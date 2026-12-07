@@ -28,20 +28,21 @@ adb_shell() { xenoid_cli adb shell "$@"; }
 log "checking microG runtime readiness"
 xenoid_cli google-services status --require-runtime > "$TMP/status.json" \
   || fail "configured Google services runtime is not ready"
-python3 - "$TMP/status.json" <<'PY' || fail "microG status contract mismatch"
+adb_shell "getprop ro.product.device" > "$TMP/product.json" \
+  || fail "runtime product could not be read"
+python3 - "$ROOT" "$INSTANCE" "$TMP/status.json" "$TMP/product.json" <<'PY' || fail "configured microG status contract mismatch"
 import json
 import sys
 from pathlib import Path
-
-status = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if status.get("schema") != "dev.xenoid.google-services-status/v2":
-    raise SystemExit(1)
-if status.get("ok") is not True or status.get("ready") is not True:
-    raise SystemExit(1)
-if status.get("provider") != "microg":
-    raise SystemExit(1)
-if status.get("release") != "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0":
-    raise SystemExit(1)
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root / "scripts"))
+from google_services_smoke_contract import select_contract
+selected = select_contract(root, sys.argv[2])
+selected.validate_status(json.loads(Path(sys.argv[3]).read_text(encoding="utf-8")))
+product = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
+if not isinstance(product, dict) or product.get("ok") is not True:
+    raise SystemExit("runtime product read failed")
+selected.validate_product(product.get("stdout"))
 PY
 
 log "building ordinary application probe"
@@ -92,14 +93,20 @@ raise SystemExit(1)
 
 python3 - \
   "$TMP/status.json" "$TMP/device-probe.json" "$TMP/apk-sha256" \
-  "$INSTANCE" "$PACKAGE" <<'PY'
+  "$INSTANCE" "$PACKAGE" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 
+root = Path(sys.argv[6]).resolve()
+sys.path.insert(0, str(root / "scripts"))
+from google_services_smoke_contract import select_contract, validate_probe
+selected = select_contract(root, sys.argv[4])
 status = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+selected.validate_status(status)
 probe = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+validate_probe(probe, selected=selected, status=status)
 apk_sha256 = Path(sys.argv[3]).read_text(encoding="ascii").strip()
 if re.fullmatch(r"[0-9a-f]{64}", apk_sha256) is None:
     raise SystemExit("probe APK digest is invalid")

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import json, os, pathlib, shutil, subprocess, sys, tempfile
-ROOT = pathlib.Path(__file__).resolve().parents[1]
+import argparse
+_parser = argparse.ArgumentParser(description=__doc__)
+_parser.add_argument('--project-root', type=pathlib.Path)
+_arguments = _parser.parse_args()
+ROOT = (_arguments.project_root or pathlib.Path(__file__).resolve().parents[1]).resolve(strict=True)
 CC = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
 if not CC:
     print(json.dumps({'ok': False, 'error': 'host C compiler not found'})); sys.exit(1)
@@ -83,7 +87,10 @@ int main(void) {
   int crypto_state_len=xprop("ro.crypto.state",crypto_state);
   int crypto_type_len=xprop("ro.crypto.type",crypto_type);
   printf("crypto=%d:%s,%d:%s\n",crypto_state_len,crypto_state,crypto_type_len,crypto_type);
-  errno=0; printf("access_frida=%d:%d\n", xaccess("/tmp/frida-marker", F_OK), errno);
+  errno=0;
+  int access_result = xaccess("/tmp/frida-marker", F_OK);
+  int access_errno = errno;
+  printf("access_frida=%d:%d\n", access_result, access_errno);
   errno=0; int open2_fd=xopen2("/dev/null",O_RDONLY); printf("open2=%d:%d\n",open2_fd>=0?0:-1,errno); if(open2_fd>=0) close(open2_fd);
   DIR *d = opendir("/tmp/xenoid-shim-dir");
   if (d) { struct dirent *e; printf("dir="); while ((e=xreaddir(d))) printf("%s,", e->d_name); printf("\n"); closedir(d); }
@@ -97,7 +104,7 @@ int main(void) {
   return 0;
 }
 '''
-with tempfile.TemporaryDirectory() as td:
+with tempfile.TemporaryDirectory(dir='/tmp', prefix='probe-') as td:
     t = pathlib.Path(td)
     marker = t/'frida-marker'
     hidden_dir = t/'xenoid-shim-dir'
@@ -124,7 +131,9 @@ with tempfile.TemporaryDirectory() as td:
     (hidden_dir/'normal').write_text('x')
     marker.write_text('x')
     shim = t/'libxenoid_shim-host.so'
-    build = subprocess.run([CC, '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-DXENOID_HOST_TEST', '-DXENOID_ENABLE_PROPERTY_GET', '-o', str(shim), str(ROOT/'native/xenoid-shim/xenoid_shim.c'), '-ldl'], text=True, capture_output=True)
+    host_header = t/'host-libc-probes.h'
+    host_header.write_text('#ifndef XENOID_HOST_LIBC_PROBES_H\n#define XENOID_HOST_LIBC_PROBES_H\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#include <dirent.h>\n#include <sys/stat.h>\n#if defined(__GLIBC__)\n#define statx xenoid_host_statx_probe\n#define getdents64 xenoid_host_getdents64_probe\n#endif\n#endif\n', encoding='utf-8')
+    build = subprocess.run([CC, '-shared', '-fPIC', '-O2', *(['-Wl,-Bsymbolic-functions'] if sys.platform == 'linux' else []), '-Wall', '-Wextra', '-DXENOID_HOST_TEST', '-DXENOID_ENABLE_PROPERTY_GET', '-include', str(host_header), '-o', str(shim), str(ROOT/'native/xenoid-shim/xenoid_shim.c'), '-ldl'], text=True, capture_output=True)
     if build.returncode != 0:
         print(json.dumps({'ok': False, 'stage': 'build-host-shim', 'stderr': build.stderr})); sys.exit(1)
     exe = t/'probe'
@@ -189,13 +198,18 @@ with tempfile.TemporaryDirectory() as td:
         'zygote_crypto_surface': 'crypto=9:encrypted,4:file' in zygote_run.stdout,
         'zygote_mac_real': 'mac=de:ad:be:ef:00:01|' in zygote_run.stdout,
     }
+    fixture_read_checks = {
+        'tcp_fixture_read': 'tcp=  sl  local_address rem_address st|' in out and '00000000:1234' in next((line for line in out.splitlines() if line.startswith('tcp=')), ''),
+        'maps_fixture_read': '/system/lib64/libc.so' in next((line for line in out.splitlines() if line.startswith('maps=')), ''),
+    }
     ok = (
         run.returncode == 0
         and all(checks.values())
+        and all(fixture_read_checks.values())
         and privileged_run.returncode == 0
         and all(privileged_checks.values())
         and zygote_run.returncode == 0
         and all(zygote_checks.values())
     )
-    print(json.dumps({'ok': ok, 'checks': checks, 'privilegedChecks': privileged_checks, 'zygoteChecks': zygote_checks, 'stdout': out, 'privilegedStdout': privileged_run.stdout, 'zygoteStdout': zygote_run.stdout, 'stderr': run.stderr + privileged_run.stderr + zygote_run.stderr}, indent=2))
+    print(json.dumps({'ok': ok, 'checks': checks, 'fixtureDirectory': str(t), 'fixtureReadChecks': fixture_read_checks, 'privilegedChecks': privileged_checks, 'zygoteChecks': zygote_checks, 'stdout': out, 'privilegedStdout': privileged_run.stdout, 'zygoteStdout': zygote_run.stdout, 'stderr': run.stderr + privileged_run.stderr + zygote_run.stderr}, indent=2))
     sys.exit(0 if ok else 1)

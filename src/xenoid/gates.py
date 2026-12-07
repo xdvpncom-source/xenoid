@@ -434,7 +434,7 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
     GateSpec(
         name="google-runtime",
         command=("scripts/smoke-google-services-gate.sh",),
-        inputs=_RUNTIME_INPUTS + ("data/google-services/*.json", "tests/google-services-runtime-probe/**/*", "runtime/redroid/microg-policy/**/*"),
+        inputs=_RUNTIME_INPUTS + ("scripts/google_services_smoke_contract.py", "data/google-services/*.json", "tests/google-services-runtime-probe/**/*", "runtime/redroid/microg-policy/**/*"),
         dependencies=("drm-runtime",),
         timeout_seconds=1200,
         cacheable=False,
@@ -803,6 +803,79 @@ class GateRunner:
             result.append((relative, data, stat.S_IMODE(after.st_mode)))
         return result
 
+    @staticmethod
+    def _scrcpy_file(path: Path, maximum: int, *, executable: bool = False) -> bytes:
+        try:
+            if not path.is_absolute() or path.resolve(strict=True) != path:
+                raise GateInputError("scrcpy_selector_path")
+            descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid not in {0, os.geteuid()}
+                    or before.st_nlink != 1 or before.st_mode & 0o022 or not 0 < before.st_size <= maximum
+                    or executable and not before.st_mode & 0o111):
+                    raise GateInputError("scrcpy_selector_file")
+                raw = stream.read(maximum + 1)
+                after = os.fstat(stream.fileno())
+            fields = ("st_dev", "st_ino", "st_size", "st_mode", "st_uid", "st_gid", "st_nlink", "st_mtime_ns", "st_ctime_ns")
+            current = path.lstat()
+            if (path.resolve(strict=True) != path or len(raw) != before.st_size
+                or any(getattr(before, k) != getattr(after, k) or getattr(before, k) != getattr(current, k) for k in fields)):
+                raise GateInputError("scrcpy_selector_changed")
+            return raw
+        except (OSError, ValueError) as error:
+            raise GateInputError("scrcpy_selector_unreadable") from error
+
+    def _selected_scrcpy(self, spec: GateSpec) -> dict[str, str] | None:
+        if spec.name != "camera-runtime":
+            return None
+        selected = os.environ.get("XENOID_SCRCPY_BIN", "")
+        expected = os.environ.get("XENOID_SCRCPY_BUNDLE_MANIFEST_SHA256", "")
+        if not selected:
+            if expected:
+                raise GateInputError("scrcpy_selector_missing")
+            return None
+        path = Path(selected)
+        raw = self._scrcpy_file(path, 128 * 1024**2, executable=True)
+        result = {"path": str(path), "launcherSha256": hashlib.sha256(raw).hexdigest()}
+        manifest_path = path.parent.parent / "bundle-manifest.json"
+        if expected or manifest_path.exists():
+            if path.name != "scrcpy" or path.parent.name != "bin":
+                raise GateInputError("scrcpy_selector_bundle_layout")
+            manifest_raw = self._scrcpy_file(manifest_path, 2 * 1024**2)
+            digest = hashlib.sha256(manifest_raw).hexdigest()
+            if expected and (_HEX_64.fullmatch(expected) is None or digest != expected):
+                raise GateInputError("scrcpy_selector_manifest_pin")
+            try:
+                manifest = json.loads(manifest_raw)
+                if manifest["schema"] != "dev.xenoid.isolated-scrcpy-bundle/v1":
+                    raise GateInputError("scrcpy_selector_bundle_schema")
+                for name, key, execute in (("bin/scrcpy", "launcherSha256", True),
+                    ("libexec/scrcpy-client", "clientSha256", True),
+                    ("libexec/ld-linux-aarch64.so.1", "loaderSha256", True)):
+                    body = self._scrcpy_file(path.parent.parent / name, 128 * 1024**2, executable=execute)
+                    row = manifest["files"][name]
+                    actual = hashlib.sha256(body).hexdigest()
+                    if row["sha256"] != actual or row["bytes"] != len(body):
+                        raise GateInputError("scrcpy_selector_bundle_file")
+                    result[key] = actual
+                result["bundleManifestSha256"] = digest
+            except (KeyError, TypeError, ValueError) as error:
+                raise GateInputError("scrcpy_selector_bundle_invalid") from error
+        icon = os.environ.get("SCRCPY_ICON_PATH", "")
+        if icon:
+            icon_raw = self._scrcpy_file(Path(icon), 4 * 1024**2)
+            result["iconPath"] = icon
+            result["iconSha256"] = hashlib.sha256(icon_raw).hexdigest()
+        return result
+
+    def _command(self, spec: GateSpec) -> tuple[str, ...]:
+        command = tuple(sys.executable if item == "{python}" else item for item in spec.command)
+        selected = self._selected_scrcpy(spec)
+        if selected is not None:
+            command += ("--scrcpy-bin", selected["path"])
+        return command
+
     def _tool_identity(self, spec: GateSpec) -> list[dict[str, str]]:
         identities: list[dict[str, str]] = []
         for tool in spec.tools:
@@ -852,6 +925,10 @@ class GateRunner:
                 ).hexdigest(),
             }
         )
+        selected_scrcpy = self._selected_scrcpy(spec)
+        if selected_scrcpy is not None:
+            identities.append({"name": "explicit-scrcpy", "identity": hashlib.sha256(
+                json.dumps(selected_scrcpy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()})
         return identities
     @staticmethod
     def _read_private_file(path: Path, *, maximum: int = 1024 * 1024) -> bytes:
@@ -895,7 +972,7 @@ class GateRunner:
         return records
 
     def _input_identity(self, spec: GateSpec, deadline: float) -> tuple[str, str]:
-        command = tuple(sys.executable if item == "{python}" else item for item in spec.command)
+        command = self._command(spec)
         command_sha = hashlib.sha256(
             json.dumps(command, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         ).hexdigest()
@@ -1109,7 +1186,7 @@ class GateRunner:
                 # and lighter live gates tolerate a stopped-observer window,
                 # but two mutators racing one container corrupt both proofs.
                 self._runtime_mutation_lock.acquire()
-            command = [sys.executable if item == "{python}" else item for item in spec.command]
+            command = list(self._command(spec))
             child_env = {
                 **os.environ,
                 "LC_ALL": "C",

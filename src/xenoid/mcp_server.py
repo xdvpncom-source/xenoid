@@ -30,7 +30,7 @@ from .cli import (
     _location_converge,
     _location_failure,
 )
-from .daemon_client import DaemonClient
+from .daemon_client import DaemonClient, wait_for_proxy_check
 from .doctor import build_doctor_report
 from .device_identity import (
     IdentityError,
@@ -344,6 +344,47 @@ def proxy_text_result(call: Any) -> dict[str, Any]:
             "error": "daemon_response_invalid",
         }
     return text_result(_sanitize_proxy_result(result))
+
+
+@dataclass(frozen=True)
+class PreparedProxyDiagnostic:
+    daemon: DaemonClient
+    ticket: dict[str, Any]
+
+
+def prepare_proxy_diagnostic(runtime: MCPRuntime) -> PreparedProxyDiagnostic | None:
+    """Allocate a continuous-mode check while the caller owns its short lock.
+
+    A legacy source returns None so its existing serialized operation remains
+    unchanged. Errors are returned through the existing proxy result sanitizer.
+    """
+    try:
+        status = runtime.daemon.proxy_status()
+        if not isinstance(status, dict) or status.get("failurePolicy") is None:
+            return None
+        controller = ProxyController(runtime.context, runtime.config, runtime.lease,
+                                     runtime.manager, runtime.daemon)
+        ticket = controller.begin_diagnostic()
+    except InstanceError as exc:
+        ticket = {"ok": False, "code": exc.code, "error": exc.code}
+    except Exception:
+        ticket = {"ok": False, "code": "daemon_unreachable", "error": "daemon_unreachable"}
+    return PreparedProxyDiagnostic(runtime.daemon, ticket)
+
+
+def finish_proxy_diagnostic(prepared: PreparedProxyDiagnostic) -> dict[str, Any]:
+    """Wait outside both dispatch locks for exactly the already allocated check."""
+    def wait() -> dict[str, Any]:
+        ticket = prepared.ticket
+        if ticket.get("ok") is not True:
+            return ticket
+        return wait_for_proxy_check(
+            prepared.daemon,
+            expected_check_id=ticket["checkId"],
+            expected_generation=ticket["generation"],
+            expected_runtime_epoch=ticket["runtimeEpoch"],
+        )
+    return proxy_text_result(wait)
 
 
 def _feature_args(runtime: MCPRuntime, **values: Any) -> SimpleNamespace:
@@ -1137,7 +1178,10 @@ def _call_stdio_tool(
                 )
         if not bool(arguments.get("dryRun", False)):
             locked.manager.migrate_legacy_token_state()
-        return call_tool(locked, name, arguments)
+        prepared = prepare_proxy_diagnostic(locked) if name == "xenoid_proxy_check" else None
+        if prepared is None:
+            return call_tool(locked, name, arguments)
+    return finish_proxy_diagnostic(prepared)
 
 
 def handle(runtime: MCPRuntime, req: dict[str, Any]) -> None:

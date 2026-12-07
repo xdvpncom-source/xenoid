@@ -24,11 +24,14 @@ from pathlib import Path
 
 ROOT = Path(sys.argv[1]).resolve()
 INSTANCE = sys.argv[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from google_services_smoke_contract import ContractFailure, select_contract, live_image_identity_matches
+CONTRACT = None
 PACKAGE = "org.example.googleservicesruntimeprobe"
 PROBE_SCHEMA = "dev.xenoid.google-services-probe/v2"
 SMOKE_SCHEMA = "dev.xenoid.google-services-smoke/v2"
 STATUS_SCHEMA = "dev.xenoid.google-services-status/v2"
-RELEASE = "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0"
+RELEASE = None
 GOOGLE_CERT = "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83"
 MICROG_CERT = "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -124,6 +127,9 @@ def google_status():
         timeout=240,
         code="google_status_invalid",
     )
+    if CONTRACT is None:
+        raise GateFailure("google_test_contract_not_selected")
+    CONTRACT.validate_status(value)
     if (
         value.get("schema") != STATUS_SCHEMA
         or value.get("ok") is not True
@@ -161,7 +167,8 @@ def google_status():
     image_match = runtime_identity.get("imageMatch")
     container_input = runtime_identity.get("containerInputSha256")
     if (
-        image_match not in {"exact", "daemon-only"}
+        image_match not in {"exact", "daemon-only", "live-image"}
+        or image_match == "live-image" and not live_image_identity_matches(runtime_identity)
         or image_match == "daemon-only" and container_input != desired_input
         or image_match == "exact" and container_input not in {None, desired_input}
         or runtime_identity.get("rootfsBootInputMatches") is not True
@@ -269,9 +276,9 @@ def sdk_root():
 
 
 def verify_imported_gmscore(tools):
-    apk = ROOT / ".xenoid" / "artifacts" / "google-services" / RELEASE / "com.google.android.gms-250932030.apk"
-    if not apk.is_file() or apk.is_symlink():
-        raise GateFailure("gmscore_asset_unavailable")
+    if CONTRACT is None:
+        raise GateFailure("google_test_contract_not_selected")
+    apk = CONTRACT.imported_gmscore()
     result = run([tools / "apksigner", "verify", "--print-certs", apk], timeout=180)
     matches = re.findall(
         r"certificate SHA-256 digest:\s*([0-9A-Fa-f:]{64,95})", result.stdout)
@@ -294,7 +301,7 @@ def parse_probe_log(raw):
     raise GateFailure("probe_result_unavailable")
 
 
-def validate_probe(value):
+def validate_probe(value, status):
     packages = value.get("packages")
     negative = value.get("negativeSignature")
     capabilities = value.get("capabilities")
@@ -324,10 +331,13 @@ def validate_probe(value):
             raise GateFailure("probe_component_mismatch")
         if version_name is not None and record.get("versionName") != version_name:
             raise GateFailure("probe_component_mismatch")
-        if record.get("legacySignersSha256") != [signer]:
-            raise GateFailure("probe_signature_mismatch")
-        if record.get("signingInfoSha256") != [signer]:
-            raise GateFailure("probe_signature_mismatch")
+        if package == "com.android.vending":
+            CONTRACT.validate_store_probe(record, status)
+        else:
+            if record.get("legacySignersSha256") != [signer]:
+                raise GateFailure("probe_signature_mismatch")
+            if record.get("signingInfoSha256") != [signer]:
+                raise GateFailure("probe_signature_mismatch")
     fused = value.get("fusedProvider")
     if not isinstance(fused, dict) or fused.get("available") is not True:
         raise GateFailure("probe_fused_provider_unavailable")
@@ -380,7 +390,7 @@ def run_probe(temp, baseline):
             continue
     if device is None:
         raise GateFailure("probe_result_unavailable")
-    validate_probe(device)
+    validate_probe(device, baseline["google"])
     result = dict(device)
     result.update({
         "instance": INSTANCE,
@@ -599,6 +609,10 @@ def empty_report():
 
 
 def execute(temp):
+    global CONTRACT, RELEASE
+    CONTRACT = select_contract(ROOT, INSTANCE)
+    RELEASE = CONTRACT.release
+    CONTRACT.validate_product(adb_shell("getprop ro.product.device"))
     log("checking the selected microG runtime")
     tools, platform = sdk_root()
     baseline = snapshot()
@@ -697,10 +711,12 @@ with tempfile.TemporaryDirectory(prefix="xenoid-google-services-gate-") as tempo
     try:
         report = execute(temp)
         exit_code = 0
-    except GateFailure as error:
+    except (GateFailure, ContractFailure) as error:
+        report["release"] = RELEASE
         report["error"] = str(error)
         log(f"failed: {error}")
     except Exception as error:
+        report["release"] = RELEASE
         report["error"] = "google_services_gate_internal_error"
         log(f"failed: {error.__class__.__name__}")
     finally:

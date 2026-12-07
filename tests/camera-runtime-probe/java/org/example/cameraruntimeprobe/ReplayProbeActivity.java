@@ -19,6 +19,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.util.Collections;
 import java.util.Arrays;
@@ -32,6 +33,7 @@ public final class ReplayProbeActivity extends Activity {
     private static final double ADVANCE_DELTA_MINIMUM = 3.0;
     private HandlerThread callbacks;
     private Handler handler;
+    private LoopCollectionEvidence loopCollectionEvidence;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -94,7 +96,7 @@ public final class ReplayProbeActivity extends Activity {
                 if (windowMs < minimumWindowMs || windowMs > 300000L) {
                     throw new IllegalArgumentException("invalid replay window");
                 }
-                report = capture(id, metadata, windowMs, expectedMode, reference);
+                report = capture(id, metadata, windowMs, expectedMode, reference, referenceVideo);
                 report.put("probe", probeName);
                 report.put("mode", expectedMode);
                 report.put("metadataCoherent", true);
@@ -118,6 +120,7 @@ public final class ReplayProbeActivity extends Activity {
                 } catch (java.io.IOException ignored) { }
             }
         }
+        appendLoopCollectionTelemetry(report);
         ProbeIo.write(this, "replay.json", report);
         runOnUiThread(() -> {
             callbacks.quitSafely();
@@ -162,20 +165,28 @@ public final class ReplayProbeActivity extends Activity {
     }
 
     private JSONObject capture(String id, ReferenceMetadata metadata, long windowMs,
-            String expectedMode, MediaMetadataRetriever reference) throws Exception {
+            String expectedMode, MediaMetadataRetriever reference,
+            String referenceVideo) throws Exception {
+        long[] referencePresentationUs = inspectPresentationTimes(referenceVideo, metadata.durationUs);
         CameraManager manager = getSystemService(CameraManager.class);
         CameraCharacteristics characteristics = manager.getCameraCharacteristics(id);
         Integer sensorOrientation =
                 characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
         int cameraRotation = sensorOrientation == null
                 ? 0 : (360 - sensorOrientation) % 360;
+        Integer timestampSource = characteristics.get(
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+        if (timestampSource == null || timestampSource
+                != CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) {
+            throw new IllegalArgumentException("replay requires elapsed realtime sensor timestamps");
+        }
+        long periodNs = Math.multiplyExact(metadata.durationUs, 1000L);
         long spacingMs = Math.min(250L, Math.max(80L, metadata.durationMs / 10L));
         long advanceOffsetMs = Math.min(metadata.durationMs - 80L,
                 Math.max(spacingMs * 3L, metadata.durationMs / 3L));
         long[] sourceOffsets = {0L, spacingMs, spacingMs * 2L, advanceOffsetMs};
         CameraSupport.Frame[] early = new CameraSupport.Frame[sourceOffsets.length];
         CameraSupport.Frame[] loop = new CameraSupport.Frame[sourceOffsets.length];
-        long referenceOffsetMs;
         boolean monotonic = true;
         boolean contentMatched = true;
         double maximumContentDelta = 0.0;
@@ -191,40 +202,62 @@ public final class ReplayProbeActivity extends Activity {
                         device, reader, sensorOrientation);
                 CameraSupport.Frame warmup = captureFrame(session, builder, reader);
                 priorTimestamp = warmup.timestamp;
-                long epoch = SystemClock.elapsedRealtime();
                 for (int index = 0; index < sourceOffsets.length; ++index) {
-                    sleepUntil(epoch + sourceOffsets[index]);
+                    if (index > 0) {
+                        sleepUntilSensorTimestamp(early[0].timestamp
+                                + sourceOffsets[index] * 1000000L);
+                    }
                     early[index] = captureFrame(session, builder, reader);
                     monotonic &= early[index].timestamp > priorTimestamp;
                     priorTimestamp = early[index].timestamp;
                 }
-                referenceOffsetMs = referenceOffset(
-                        reference, early[0], metadata, cameraRotation);
+                loop = collectSourceIndexLoop(session, builder, reader, early,
+                        referencePresentationUs, metadata.durationUs, warmup.timestamp,
+                        Math.addExact(early[0].timestamp, Math.multiplyExact(windowMs, 1000000L)));
+                for (CameraSupport.Frame frame : loop) {
+                    monotonic &= frame.timestamp > priorTimestamp;
+                    priorTimestamp = frame.timestamp;
+                }
+
+                sleepUntilSensorTimestamp(early[0].timestamp + windowMs * 1000000L);
+                CameraSupport.Frame continued = captureFrame(session, builder, reader);
+                monotonic &= continued.timestamp > priorTimestamp;
+                CameraSupport.Frame firstFrame = early[0];
+                session.close();
+                device.close();
+                waitForAvailable(manager, id);
+                CameraSupport.Frame[] reopenedCapture = captureReopened(
+                        manager, id, sensorOrientation,
+                        sensorPhaseNs(firstFrame.timestamp, warmup.timestamp, periodNs), periodNs);
+                CameraSupport.Frame reopened = reopenedCapture[1];
                 for (int index = 0; index < early.length; ++index) {
-                    double delta = referenceDelta(reference, early[index],
-                            referenceOffsetMs + sourceOffsets[index],
+                    double delta = referenceDeltaAtSensorPhase(reference, early[index],
+                            warmup.timestamp,
                             metadata, cameraRotation);
                     maximumContentDelta = Math.max(maximumContentDelta, delta);
                     contentMatched &= delta <= CONTENT_DELTA_LIMIT;
                 }
 
                 for (int index = 0; index < sourceOffsets.length; ++index) {
-                    sleepUntil(epoch + metadata.durationMs + sourceOffsets[index]);
-                    loop[index] = captureFrame(session, builder, reader);
-                    monotonic &= loop[index].timestamp > priorTimestamp;
-                    priorTimestamp = loop[index].timestamp;
-                    double delta = referenceDelta(reference, loop[index],
-                            referenceOffsetMs + sourceOffsets[index],
+                    double delta = referenceDeltaAtSensorPhase(reference, loop[index],
+                            warmup.timestamp,
                             metadata, cameraRotation);
                     maximumContentDelta = Math.max(maximumContentDelta, delta);
                     contentMatched &= delta <= CONTENT_DELTA_LIMIT;
                 }
 
-                sleepUntil(epoch + windowMs);
-                CameraSupport.Frame continued = captureFrame(session, builder, reader);
-                monotonic &= continued.timestamp > priorTimestamp;
-                double continuedDelta = referenceDelta(reference, continued,
-                        referenceOffsetMs + windowMs, metadata, cameraRotation);
+                // Every additional capture keeps the original content36 path.
+                // All retriever work remains after continued and reopen captures.
+                for (CameraSupport.Frame candidate : loopCollectionEvidence.candidates) {
+                    double delta = referenceDeltaAtSensorPhase(reference, candidate,
+                            warmup.timestamp, metadata, cameraRotation);
+                    loopCollectionEvidence.contentDeltas.add(delta);
+                    maximumContentDelta = Math.max(maximumContentDelta, delta);
+                    contentMatched &= delta <= CONTENT_DELTA_LIMIT;
+                }
+
+                double continuedDelta = referenceDeltaAtSensorPhase(reference, continued,
+                        warmup.timestamp, metadata, cameraRotation);
                 maximumContentDelta = Math.max(maximumContentDelta, continuedDelta);
                 contentMatched &= continuedDelta <= CONTENT_DELTA_LIMIT;
 
@@ -258,23 +291,43 @@ public final class ReplayProbeActivity extends Activity {
                 double postLoopAdvanceDelta =
                         CameraSupport.meanDelta(loop[0].sample,
                                 loop[loop.length - 1].sample);
-                boolean advancing = early[0].fingerprint
-                        != early[early.length - 1].fingerprint
-                        && advanceDelta >= ADVANCE_DELTA_MINIMUM;
-                boolean postLoopAdvancing = loop[0].fingerprint
-                        != loop[loop.length - 1].fingerprint
-                        && postLoopAdvanceDelta >= ADVANCE_DELTA_MINIMUM;
+                // Criterion v2: exact input frames at BOTH actual sensor
+                // phases, acquired only after all captures (including reopen).
+                // These references are independent of the content-neighbor
+                // pixel search above and of every captured score.
+                byte[][] earlyReference = new byte[early.length][];
+                byte[][] loopReference = new byte[loop.length][];
+                int[] earlyReferenceIndices = new int[early.length];
+                int[] loopReferenceIndices = new int[loop.length];
+                for (int index = 0; index < early.length; ++index) {
+                    int earlyIndex = referenceFrameIndexAtSensorPhase(referencePresentationUs,
+                            metadata.durationUs, early[index].timestamp, warmup.timestamp);
+                    int loopIndex = referenceFrameIndexAtSensorPhase(referencePresentationUs,
+                            metadata.durationUs, loop[index].timestamp, warmup.timestamp);
+                    earlyReferenceIndices[index] = earlyIndex;
+                    loopReferenceIndices[index] = loopIndex;
+                    earlyReference[index] = exactProgressReferenceSample(
+                            reference, earlyIndex, metadata, cameraRotation);
+                    loopReference[index] = loopIndex == earlyIndex ? earlyReference[index]
+                            : exactProgressReferenceSample(reference, loopIndex, metadata, cameraRotation);
+                }
+                double[] earlyExact = new double[4], loopExact = new double[4];
+                for (int i = 0; i < 4; ++i) {
+                    earlyExact[i] = CameraSupport.meanDelta(early[i].sample, earlyReference[i]);
+                    loopExact[i] = CameraSupport.meanDelta(loop[i].sample, loopReference[i]);
+                }
+                loopCollectionEvidence.earlyExactReferenceDeltas = earlyExact;
+                loopCollectionEvidence.loopExactReferenceDeltas = loopExact;
+                int[] progressPair = coupledReferenceProgressPair(earlyReference, loopReference);
+                double earlyReferenceDelta = CameraSupport.meanDelta(
+                        earlyReference[progressPair[0]], earlyReference[progressPair[1]]);
+                double loopReferenceDelta = CameraSupport.meanDelta(
+                        loopReference[progressPair[0]], loopReference[progressPair[1]]);
+                boolean advancing = referenceSelectedAdvancing(early, progressPair, earlyReferenceDelta);
+                boolean postLoopAdvancing = referenceSelectedAdvancing(loop, progressPair, loopReferenceDelta);
 
-                CameraSupport.Frame firstFrame = early[0];
-                session.close();
-                device.close();
-                waitForAvailable(manager, id);
-                CameraSupport.Frame reopened = captureReopened(
-                        manager, id, sensorOrientation);
-                long reopenOffsetMs = referenceOffset(
-                        reference, reopened, metadata, cameraRotation);
-                double reopenContentDelta = referenceDelta(reference, reopened,
-                        reopenOffsetMs, metadata, cameraRotation);
+                double reopenContentDelta = referenceDeltaAtSensorPhase(reference, reopened,
+                        reopenedCapture[0].timestamp, metadata, cameraRotation);
                 contentMatched &= reopenContentDelta <= CONTENT_DELTA_LIMIT;
                 maximumContentDelta =
                         Math.max(maximumContentDelta, reopenContentDelta);
@@ -306,6 +359,40 @@ public final class ReplayProbeActivity extends Activity {
                 result.put("minimumCorrespondingDelta", minimumPairDelta);
                 result.put("reopenDelta", reopenPairDelta);
                 result.put("windowSeconds", windowMs / 1000L);
+                result.put("referenceSelectedProgressV2", true);
+                JSONObject progressCriterion = new JSONObject();
+                progressCriterion.put("versionCount", 2);
+                progressCriterion.put("sourceOnlyPairSelection", true);
+                progressCriterion.put("bothActualCyclesReferenceSelection", true);
+                progressCriterion.put("sampleCount", early.length);
+                progressCriterion.put("referenceSampleCount", early.length + loop.length);
+                progressCriterion.put("candidatePairCount", 6);
+                progressCriterion.put("firstSampleIndexCount", progressPair[0]);
+                progressCriterion.put("secondSampleIndexCount", progressPair[1]);
+                progressCriterion.put("referenceDelta", Math.min(earlyReferenceDelta, loopReferenceDelta));
+                progressCriterion.put("earlyReferenceDelta", earlyReferenceDelta);
+                progressCriterion.put("loopReferenceDelta", loopReferenceDelta);
+                progressCriterion.put("earlyDelta", CameraSupport.meanDelta(
+                        early[progressPair[0]].sample, early[progressPair[1]].sample));
+                progressCriterion.put("loopDelta", CameraSupport.meanDelta(
+                        loop[progressPair[0]].sample, loop[progressPair[1]].sample));
+                progressCriterion.put("earlySourceFrameIndexCount", new JSONArray(earlyReferenceIndices));
+                progressCriterion.put("loopSourceFrameIndexCount", new JSONArray(loopReferenceIndices));
+                progressCriterion.put("exactSourceDurationMicroseconds", metadata.durationUs);
+                result.put("progressCriterion", progressCriterion);
+                JSONObject endpoints = new JSONObject();
+                endpoints.put("usedForAcceptance", false);
+                endpoints.put("advanceDelta", advanceDelta);
+                endpoints.put("postLoopAdvanceDelta", postLoopAdvanceDelta);
+                endpoints.put("earlyReferenceDelta", CameraSupport.meanDelta(
+                        earlyReference[0], earlyReference[earlyReference.length - 1]));
+                endpoints.put("loopReferenceDelta", CameraSupport.meanDelta(
+                        loopReference[0], loopReference[loopReference.length - 1]));
+                endpoints.put("earlyEndpointFingerprintEqual",
+                        early[0].fingerprint == early[early.length - 1].fingerprint);
+                endpoints.put("loopEndpointFingerprintEqual",
+                        loop[0].fingerprint == loop[loop.length - 1].fingerprint);
+                result.put("endpointDiagnostics", endpoints);
                 return result;
             } finally {
                 session.close();
@@ -315,8 +402,330 @@ public final class ReplayProbeActivity extends Activity {
         }
     }
 
-    private CameraSupport.Frame captureReopened(CameraManager manager, String id,
-            Integer sensorOrientation) throws Exception {
+
+    // Acquisition uses only the source timeline and actual SENSOR timestamps.
+    // Pixel comparisons occur later and cannot influence this plan.
+    static final class SourceIndexLoopPlan {
+        static final int MAX_CANDIDATES = 256;
+        final long[] pointsUs;
+        final long durationUs, epochNs, periodNs, targetCycle, deadlineNs;
+        final int[] wanted = new int[4];
+        final long[] windowStartNanoseconds = new long[4];
+        final long[] windowEndNanoseconds = new long[4];
+        int accepted, candidateCount, failureCode;
+        long lastSensorNs;
+
+        SourceIndexLoopPlan(long[] points, long duration, long epoch,
+                long[] earlyNs, long deadline) {
+            if (earlyNs == null || earlyNs.length != 4) {
+                throw fail(1);
+            }
+            pointsUs = points.clone();
+            durationUs = duration;
+            epochNs = epoch;
+            periodNs = Math.multiplyExact(duration, 1000L);
+            deadlineNs = deadline;
+            long earlyCycle = sourceCycleCount(earlyNs[0], epoch, periodNs);
+            for (int i = 0; i < 4; ++i) {
+                wanted[i] = referenceFrameIndexAtSensorPhase(points, duration, earlyNs[i], epoch);
+                if (sourceCycleCount(earlyNs[i], epoch, periodNs) != earlyCycle
+                        || i > 0 && (earlyNs[i] <= earlyNs[i - 1]
+                        || wanted[i] <= wanted[i - 1])) {
+                    throw fail(1);
+                }
+            }
+            targetCycle = Math.addExact(earlyCycle, 1L);
+            long base = Math.addExact(epoch, Math.multiplyExact(targetCycle, periodNs));
+            for (int i = 0; i < 4; ++i) {
+                // The existing floor lookup maps phase before points[0] to 0.
+                long lowerUs = wanted[i] == 0 ? 0L : points[wanted[i]];
+                long upperUs = wanted[i] + 1 == points.length
+                        ? duration : points[wanted[i] + 1];
+                windowStartNanoseconds[i] = Math.addExact(base, Math.multiplyExact(lowerUs, 1000L));
+                windowEndNanoseconds[i] = Math.addExact(base, Math.multiplyExact(upperUs, 1000L));
+                if (windowEndNanoseconds[i] <= windowStartNanoseconds[i]
+                        || windowStartNanoseconds[i] > deadline) throw fail(1);
+            }
+            lastSensorNs = earlyNs[3];
+        }
+
+        IllegalStateException fail(int code) {
+            failureCode = code;
+            return new IllegalStateException("source-index loop collection failure " + code);
+        }
+
+        void beforeCapture(long nowNs) {
+            if (nowNs > deadlineNs) throw fail(3);
+            if (candidateCount >= MAX_CANDIDATES) throw fail(4);
+            if (accepted >= 4) throw fail(7);
+        }
+
+        boolean observe(long sensorNs, long receivedNs) {
+            if (candidateCount >= MAX_CANDIDATES) throw fail(4);
+            ++candidateCount;
+            // Logical rejection after an unchanged, potentially blocking call.
+            // This is not a new preemptive per-window capture timeout.
+            if (receivedNs > deadlineNs || sensorNs > deadlineNs) throw fail(3);
+            if (sensorNs <= lastSensorNs) throw fail(2);
+            lastSensorNs = sensorNs;
+            if (sourceCycleCount(sensorNs, epochNs, periodNs) != targetCycle) throw fail(5);
+            int index = referenceFrameIndexAtSensorPhase(pointsUs, durationUs, sensorNs, epochNs);
+            if (sensorNs >= windowEndNanoseconds[accepted] || index > wanted[accepted]) throw fail(6);
+            if (index < wanted[accepted]) return false;
+            if (sensorNs < windowStartNanoseconds[accepted]) throw fail(6);
+            ++accepted;
+            return true;
+        }
+    }
+
+    static long sourceCycleCount(long timestampNs, long epochNs, long periodNs) {
+        if (periodNs <= 0L || timestampNs < epochNs) {
+            throw new IllegalArgumentException("invalid source cycle");
+        }
+        return (timestampNs - epochNs) / periodNs;
+    }
+
+    private static final class LoopCollectionEvidence {
+        final CameraSupport.Frame[] early;
+        final long[] pointsUs;
+        final long durationUs, epochNs, deadlineNs;
+        final java.util.ArrayList<CameraSupport.Frame> candidates = new java.util.ArrayList<>();
+        final java.util.ArrayList<Long> sendNs = new java.util.ArrayList<>();
+        final java.util.ArrayList<Long> receiveNs = new java.util.ArrayList<>();
+        final java.util.ArrayList<Double> contentDeltas = new java.util.ArrayList<>();
+        final int[] selectedCandidateIndices = {-1, -1, -1, -1};
+        SourceIndexLoopPlan plan;
+        double[] earlyExactReferenceDeltas, loopExactReferenceDeltas;
+
+        LoopCollectionEvidence(CameraSupport.Frame[] frames, long[] points,
+                long duration, long epoch, long deadline) {
+            early = frames.clone(); pointsUs = points.clone();
+            durationUs = duration; epochNs = epoch; deadlineNs = deadline;
+        }
+
+        JSONObject telemetry() throws Exception {
+            JSONObject out = new JSONObject();
+            out.put("versionCount", 1);
+            out.put("sourceIndexOnlyFirstMatch", true);
+            out.put("extraCycleRetryAllowed", false);
+            out.put("logicalDeadlineNanoseconds", deadlineNs);
+            out.put("hardPreemptiveWindowTimeoutClaimed", false);
+            out.put("maximumCandidateCount", SourceIndexLoopPlan.MAX_CANDIDATES);
+            out.put("candidateCount", candidates.size());
+            out.put("acceptedPairCount", plan == null ? 0 : plan.accepted);
+            out.put("failureCodeCount", plan == null ? 1 : plan.failureCode);
+            out.put("complete", plan != null && plan.accepted == 4 && plan.failureCode == 0);
+            out.put("exactSourceDurationMicroseconds", durationUs);
+            JSONArray earlyTs = new JSONArray(), earlyIndex = new JSONArray(), earlyCycle = new JSONArray();
+            long period = Math.multiplyExact(durationUs, 1000L);
+            for (CameraSupport.Frame frame : early) {
+                earlyTs.put(frame.timestamp);
+                earlyIndex.put(referenceFrameIndexAtSensorPhase(pointsUs, durationUs, frame.timestamp, epochNs));
+                earlyCycle.put(sourceCycleCount(frame.timestamp, epochNs, period));
+            }
+            out.put("earlySensorTimestampNanoseconds", earlyTs);
+            out.put("earlySourceFrameIndexCount", earlyIndex);
+            out.put("earlyCycleCount", earlyCycle);
+            JSONArray candidateTs = new JSONArray(), candidateIndex = new JSONArray(), candidateCycle = new JSONArray();
+            for (CameraSupport.Frame frame : candidates) {
+                candidateTs.put(frame.timestamp);
+                candidateIndex.put(referenceFrameIndexAtSensorPhase(pointsUs, durationUs, frame.timestamp, epochNs));
+                candidateCycle.put(sourceCycleCount(frame.timestamp, epochNs, period));
+            }
+            out.put("candidateSensorTimestampNanoseconds", candidateTs);
+            out.put("candidateSourceFrameIndexCount", candidateIndex);
+            out.put("candidateCycleCount", candidateCycle);
+            out.put("captureSendNanoseconds", new JSONArray(sendNs));
+            out.put("captureReceiveNanoseconds", new JSONArray(receiveNs));
+            out.put("selectedCandidateIndexCount", new JSONArray(selectedCandidateIndices));
+            out.put("candidateContentComparedCount", contentDeltas.size());
+            out.put("candidateContentDelta", new JSONArray(contentDeltas));
+            if (plan != null) {
+                out.put("targetCycleCount", plan.targetCycle);
+                out.put("windowStartNanoseconds", new JSONArray(plan.windowStartNanoseconds));
+                out.put("windowEndNanoseconds", new JSONArray(plan.windowEndNanoseconds));
+            }
+            JSONArray pairs = new JSONArray();
+            for (int i = 0; i < 4; ++i) {
+                int selected = selectedCandidateIndices[i];
+                if (selected < 0) continue;
+                CameraSupport.Frame frame = candidates.get(selected);
+                JSONObject pair = new JSONObject();
+                pair.put("pairIndexCount", i);
+                pair.put("earlySensorTimestampNanoseconds", early[i].timestamp);
+                pair.put("loopSensorTimestampNanoseconds", frame.timestamp);
+                pair.put("earlySourceFrameIndexCount", earlyIndex.getInt(i));
+                pair.put("loopSourceFrameIndexCount", candidateIndex.getInt(selected));
+                pair.put("correspondingDelta", CameraSupport.meanDelta(early[i].sample, frame.sample));
+                if (earlyExactReferenceDeltas != null && loopExactReferenceDeltas != null) {
+                    pair.put("earlyExactReferenceDelta", earlyExactReferenceDeltas[i]);
+                    pair.put("loopExactReferenceDelta", loopExactReferenceDeltas[i]);
+                }
+                pairs.put(pair);
+            }
+            out.put("pairMeasurements", pairs);
+            out.put("exactReferenceContentAvailable", earlyExactReferenceDeltas != null && loopExactReferenceDeltas != null);
+            return out;
+        }
+    }
+
+    private CameraSupport.Frame[] collectSourceIndexLoop(CameraCaptureSession session,
+            CaptureRequest.Builder builder, CameraSupport.FrameReader reader,
+            CameraSupport.Frame[] early, long[] pointsUs, long durationUs,
+            long epochNs, long logicalDeadlineNs) throws Exception {
+        LoopCollectionEvidence evidence = new LoopCollectionEvidence(
+                early, pointsUs, durationUs, epochNs, logicalDeadlineNs);
+        loopCollectionEvidence = evidence;
+        long[] earlyNs = new long[4];
+        for (int i = 0; i < 4; ++i) earlyNs[i] = early[i].timestamp;
+        SourceIndexLoopPlan plan = new SourceIndexLoopPlan(
+                pointsUs, durationUs, epochNs, earlyNs, logicalDeadlineNs);
+        evidence.plan = plan;
+        CameraSupport.Frame[] selected = new CameraSupport.Frame[4];
+        while (plan.accepted < 4) {
+            // No pre-target request can consume the next wanted decoder window.
+            sleepUntilSensorTimestamp(plan.windowStartNanoseconds[plan.accepted]);
+            long sent = SystemClock.elapsedRealtimeNanos();
+            plan.beforeCapture(sent);
+            CameraSupport.Frame candidate = captureFrame(session, builder, reader);
+            long received = SystemClock.elapsedRealtimeNanos();
+            evidence.candidates.add(candidate);
+            evidence.sendNs.add(sent); evidence.receiveNs.add(received);
+            int slot = plan.accepted;
+            if (plan.observe(candidate.timestamp, received)) {
+                selected[slot] = candidate;
+                evidence.selectedCandidateIndices[slot] = evidence.candidates.size() - 1;
+            }
+        }
+        return selected;
+    }
+
+    private void appendLoopCollectionTelemetry(JSONObject report) {
+        if (loopCollectionEvidence == null) return;
+        try {
+            report.put("loopCollection", loopCollectionEvidence.telemetry());
+        } catch (Throwable error) {
+            try { report.put("loopCollectionTraceIncomplete", true); }
+            catch (Throwable ignored) { }
+        }
+    }
+
+    static int[] coupledReferenceProgressPair(byte[][] early, byte[][] loop) {
+        if (early == null || loop == null || early.length != 4 || loop.length != 4) {
+            throw new IllegalArgumentException("four references per actual cycle required");
+        }
+        for (byte[][] cycle : new byte[][][] {early, loop}) {
+            for (byte[] sample : cycle) {
+                if (sample == null || sample.length != 16 * 12 * 3) {
+                    throw new IllegalArgumentException("complete source reference sample required");
+                }
+            }
+        }
+        int first = 0, second = 1;
+        double maximum = -1.0;
+        for (int left = 0; left < 3; ++left) {
+            for (int right = left + 1; right < 4; ++right) {
+                double earlyDelta = CameraSupport.meanDelta(early[left], early[right]);
+                double loopDelta = CameraSupport.meanDelta(loop[left], loop[right]);
+                double coupled = Math.min(earlyDelta, loopDelta);
+                if (!Double.isFinite(coupled) || coupled < 0.0) {
+                    throw new IllegalArgumentException("finite reference contrast required");
+                }
+                // Strict improvement preserves the first lexicographic tie.
+                if (coupled > maximum) {
+                    maximum = coupled;
+                    first = left;
+                    second = right;
+                }
+            }
+        }
+        return new int[] {first, second};
+    }
+
+    static boolean referenceSelectedAdvancing(CameraSupport.Frame[] frames,
+            int[] pair, double referenceDelta) {
+        if (frames == null || frames.length != 4 || pair == null || pair.length != 2
+                || pair[0] < 0 || pair[0] >= pair[1] || pair[1] >= frames.length
+                || !Double.isFinite(referenceDelta)) {
+            throw new IllegalArgumentException("complete reference-selected progress required");
+        }
+        CameraSupport.Frame first = frames[pair[0]];
+        CameraSupport.Frame second = frames[pair[1]];
+        if (first == null || second == null || first.sample == null || second.sample == null
+                || first.sample.length != 16 * 12 * 3 || second.sample.length != 16 * 12 * 3) {
+            throw new IllegalArgumentException("complete captured progress samples required");
+        }
+        return referenceDelta >= ADVANCE_DELTA_MINIMUM
+                && first.fingerprint != second.fingerprint
+                && CameraSupport.meanDelta(first.sample, second.sample) >= ADVANCE_DELTA_MINIMUM;
+    }
+
+    static int referenceFrameIndexAtSensorPhase(long[] pointsUs, long durationUs,
+            long timestampNs, long epochNs) {
+        if (durationUs <= 0L || pointsUs == null || pointsUs.length == 0
+                || pointsUs.length > 100000) {
+            throw new IllegalArgumentException("source presentation table required");
+        }
+        long previous = -1L;
+        for (long value : pointsUs) {
+            if (value < 0L || value >= durationUs || value <= previous) {
+                throw new IllegalArgumentException("source presentation table invalid");
+            }
+            previous = value;
+        }
+        long phaseUs = sensorPhaseNs(timestampNs, epochNs,
+                Math.multiplyExact(durationUs, 1000L)) / 1000L;
+        int index = Arrays.binarySearch(pointsUs, phaseUs);
+        return index >= 0 ? index : Math.max(0, -index - 2);
+    }
+
+    private static long[] inspectPresentationTimes(String path, long durationUs) throws Exception {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(path);
+            for (int track = 0; track < extractor.getTrackCount(); ++track) {
+                MediaFormat format = extractor.getTrackFormat(track);
+                String mime = format.getString(MediaFormat.KEY_MIME);
+                if (mime == null || !mime.startsWith("video/")) continue;
+                if (format.getLong(MediaFormat.KEY_DURATION) != durationUs) {
+                    throw new IllegalArgumentException("source timeline duration mismatch");
+                }
+                extractor.selectTrack(track);
+                java.util.TreeSet<Long> points = new java.util.TreeSet<>();
+                for (int count = 0; ; ++count) {
+                    long value = extractor.getSampleTime();
+                    if (value < 0L) break;
+                    if (count >= 100000 || value >= durationUs || !points.add(value)) {
+                        throw new IllegalArgumentException("source PTS table invalid");
+                    }
+                    if (!extractor.advance()) break;
+                }
+                if (points.isEmpty()) throw new IllegalArgumentException("source PTS table empty");
+                long[] result = new long[points.size()];
+                int index = 0;
+                for (long value : points) result[index++] = value;
+                return result;
+            }
+            throw new IllegalArgumentException("source video track missing");
+        } finally {
+            extractor.release();
+        }
+    }
+
+    private static byte[] exactProgressReferenceSample(MediaMetadataRetriever reference,
+            int frameIndex, ReferenceMetadata metadata, int cameraRotation) {
+        Bitmap bitmap = reference.getFrameAtIndex(frameIndex);
+        if (bitmap == null) throw new IllegalStateException("source reference frame unavailable");
+        try {
+            return CameraSupport.transformedBitmapSample(bitmap, 320, 240,
+                    referenceBitmapRotation(metadata, bitmap, cameraRotation));
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private CameraSupport.Frame[] captureReopened(CameraManager manager, String id,
+            Integer sensorOrientation, long phaseNs, long periodNs) throws Exception {
         CameraDevice device = CameraSupport.open(manager, id, handler);
         try (CameraSupport.FrameReader reader = new CameraSupport.FrameReader(
                 320, 240, ImageFormat.YUV_420_888, 4, handler)) {
@@ -325,8 +734,12 @@ public final class ReplayProbeActivity extends Activity {
             try {
                 CaptureRequest.Builder builder =
                         recordRequest(device, reader, sensorOrientation);
-                captureFrame(session, builder, reader);
-                return captureFrame(session, builder, reader);
+                CameraSupport.Frame warmup = captureFrame(session, builder, reader);
+                long deadlineNs = nextPhaseDeadlineNs(warmup.timestamp, phaseNs,
+                        periodNs, SystemClock.elapsedRealtimeNanos());
+                sleepUntilSensorTimestamp(deadlineNs);
+                CameraSupport.Frame frame = captureFrame(session, builder, reader);
+                return new CameraSupport.Frame[] {warmup, frame};
             } finally {
                 session.close();
             }
@@ -414,7 +827,7 @@ public final class ReplayProbeActivity extends Activity {
                     throw new IllegalArgumentException("inconsistent reference metadata");
                 }
                 return new ReferenceMetadata(
-                        durationMs, width, height, rotation, mime);
+                        durationUs, durationMs, width, height, rotation, mime);
             }
             throw new IllegalArgumentException("reference video track missing");
         } finally {
@@ -435,6 +848,21 @@ public final class ReplayProbeActivity extends Activity {
             throw new IllegalArgumentException("invalid reference rotation");
         }
         return rotation;
+    }
+
+    private static double referenceDeltaAtSensorPhase(MediaMetadataRetriever retriever,
+            CameraSupport.Frame frame, long sensorEpochNs, ReferenceMetadata metadata,
+            int cameraRotation) {
+        long periodNs = Math.multiplyExact(metadata.durationUs, 1000L);
+        long phaseNs = sensorPhaseNs(frame.timestamp, sensorEpochNs, periodNs);
+        double best = Double.POSITIVE_INFINITY;
+        for (long adjustmentMs = -60L; adjustmentMs <= 60L; adjustmentMs += 30L) {
+            long candidateNs = (phaseNs + adjustmentMs * 1000000L) % periodNs;
+            if (candidateNs < 0L) candidateNs += periodNs;
+            best = Math.min(best, referenceFrameDelta(retriever, frame,
+                    candidateNs / 1000000L, metadata, cameraRotation));
+        }
+        return best;
     }
 
     private static long referenceOffset(MediaMetadataRetriever retriever,
@@ -493,20 +921,45 @@ public final class ReplayProbeActivity extends Activity {
                 + (retrieverAppliedRotation ? 0 : metadata.rotation));
     }
 
-    private static void sleepUntil(long deadlineMs) throws InterruptedException {
-        long remaining = deadlineMs - SystemClock.elapsedRealtime();
-        if (remaining > 0L) Thread.sleep(remaining);
+    private static long sensorPhaseNs(long timestampNs, long sensorEpochNs,
+            long periodNs) {
+        if (periodNs <= 0L || timestampNs < sensorEpochNs) {
+            throw new IllegalArgumentException("invalid replay sensor phase");
+        }
+        return (timestampNs - sensorEpochNs) % periodNs;
+    }
+
+    private static long nextPhaseDeadlineNs(long sensorEpochNs, long phaseNs,
+            long periodNs, long nowNs) {
+        if (periodNs <= 0L || phaseNs < 0L || phaseNs >= periodNs) {
+            throw new IllegalArgumentException("invalid reopen sensor phase");
+        }
+        long deadlineNs = Math.addExact(sensorEpochNs, phaseNs);
+        if (deadlineNs <= nowNs) {
+            long cycles = (nowNs - deadlineNs) / periodNs + 1L;
+            deadlineNs = Math.addExact(deadlineNs, Math.multiplyExact(cycles, periodNs));
+        }
+        return deadlineNs;
+    }
+
+    private static void sleepUntilSensorTimestamp(long deadlineNs) throws InterruptedException {
+        long remaining;
+        while ((remaining = deadlineNs - SystemClock.elapsedRealtimeNanos()) > 0L) {
+            Thread.sleep(remaining / 1000000L, (int) (remaining % 1000000L));
+        }
     }
 
     private static final class ReferenceMetadata {
+        final long durationUs;
         final long durationMs;
         final int width;
         final int height;
         final int rotation;
         final String trackMime;
 
-        ReferenceMetadata(long durationMs, int width, int height,
+        ReferenceMetadata(long durationUs, long durationMs, int width, int height,
                 int rotation, String trackMime) {
+            this.durationUs = durationUs;
             this.durationMs = durationMs;
             this.width = width;
             this.height = height;

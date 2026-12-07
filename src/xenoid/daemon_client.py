@@ -23,6 +23,7 @@ PROXY_MAX_REQUEST_BYTES = 6 * 1024 * 1024 + 4096
 PROXY_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 PROXY_MAX_SOURCE_BYTES = 1024 * 1024
 PROXY_CHECK_TIMEOUT_SECONDS = 300.0
+_UNSET_PROXY_FAILURE_POLICY = object()
 KEYBOX_STATUS_TIMEOUT_SECONDS = 30.0
 KEYBOX_MUTATION_TIMEOUT_SECONDS = 180.0
 
@@ -280,6 +281,62 @@ def _validated_proxy_mutation(
     return value
 
 
+def _failure_policy(value: Any) -> Optional[dict[str, Any]]:
+    from .proxy_source import normalize_proxy_failure_policy
+    return normalize_proxy_failure_policy(value) if value is not None else None
+
+
+def _failure_policy_digest(value: Any) -> str:
+    import hashlib
+    policy = _failure_policy(value)
+    return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest() if policy is not None else ""
+
+
+def proxy_routing_ready(status: Any, host: Any = None) -> bool:
+    """Current local route proof, independently of an optional internet diagnostic."""
+    if not isinstance(status, dict) or status.get("ok") is not True or status.get("stateReadable") is not True:
+        return False
+    if status.get("enabled") is not True or status.get("configured") is not True or status.get("quarantined") is not False:
+        return False
+    generation, check_id = status.get("generation"), status.get("checkId")
+    report = status.get("report")
+    if (not _proxy_counter(generation) or not _proxy_counter(check_id)
+            or not isinstance(status.get("runtimeEpoch"), str) or not _RUNTIME_EPOCH_PATTERN.fullmatch(status["runtimeEpoch"])
+            or not isinstance(report, dict) or report.get("generation") != generation
+            or type(report.get("checkId")) is not int or not 0 <= report["checkId"] <= check_id
+            or report.get("phase") != "active" or report.get("structuralApplied") is not True):
+        return False
+    try:
+        policy = _failure_policy(status.get("failurePolicy"))
+    except (ValueError, TypeError):
+        return False
+    if policy is None:
+        probe = status.get("probe")
+        ready = (report.get("checkId") == check_id and check_id > 0
+                 and report.get("dataPlaneVerified") is True and not report.get("errorCode")
+                 and isinstance(probe, dict) and probe.get("checkId") == check_id and not probe.get("errorCode")
+                 and _proxy_capabilities_match(report.get("capabilities"), status.get("udpAllowed"), status.get("ipv6Allowed"))
+                 and _proxy_capabilities_match(probe.get("capabilities"), status.get("udpAllowed"), status.get("ipv6Allowed")))
+    else:
+        upstream = report.get("upstreamState")
+        verified, code = report.get("dataPlaneVerified"), report.get("errorCode", "")
+        ready = (report.get("failurePolicy") == "retry_proxy" and report.get("failurePolicyDigest") == _failure_policy_digest(policy)
+                 and ((upstream == "unknown" and verified is False and code in {"", "source_fetch_denied", "provider_empty", "worker_unavailable", "compiler_unavailable", "probe_path_unverified"})
+                      or (upstream == "retrying" and verified is False and code in {"probe_timeout", "probe_failed", "proxy_outbound_unavailable"})
+                      or (upstream == "online" and verified is True and code == "")))
+    if not ready or host is None:
+        return bool(ready)
+    if (not isinstance(host, dict) or host.get("ok") is not True or host.get("phase") != "active"
+            or host.get("structuralApplied") is not True
+            or host.get("generation") != generation or host.get("runtimeEpoch") != status.get("runtimeEpoch")):
+        return False
+    if policy is not None and (host.get("failurePolicy") != policy or host.get("failurePolicyDigest") != _failure_policy_digest(policy)):
+        return False
+    a, b = report.get("counters"), host.get("counters")
+    return (isinstance(a, dict) and isinstance(b, dict) and bool(a) and set(a) == set(b)
+            and all(type(value) is int and value >= 0 and type(b.get(name)) is int and b[name] >= value for name, value in a.items()))
+
+
 def _validated_proxy_status(value: Any, instance_id: str) -> dict[str, Any]:
     expected = {
         "ok",
@@ -303,7 +360,7 @@ def _validated_proxy_status(value: Any, instance_id: str) -> dict[str, Any]:
     }
     if (
         not isinstance(value, dict)
-        or set(value) != expected
+        or set(value) not in (expected, expected | {"failurePolicy"})
         or value.get("schemaVersion") != 2
         or not isinstance(value.get("stateReadable"), bool)
         or value.get("instanceId") not in (None, "", instance_id)
@@ -350,6 +407,12 @@ def _validated_proxy_status(value: Any, instance_id: str) -> dict[str, Any]:
         and not isinstance(value.get("probe"), dict)
     ):
         return _proxy_failure("daemon_response_invalid")
+    if "failurePolicy" in value:
+        try:
+            if _failure_policy(value["failurePolicy"]) is None or value.get("configured") is not True:
+                return _proxy_failure("daemon_response_invalid")
+        except (ValueError, TypeError):
+            return _proxy_failure("daemon_response_invalid")
     source_kind = value.get("sourceKind")
     if value["configured"]:
         if source_kind not in {"endpoint", "uri_list", "clash", "subscription"}:
@@ -394,7 +457,7 @@ def _validated_proxy_export(value: Any, instance_id: str) -> dict[str, Any]:
         return value
     if (
         not isinstance(source, dict)
-        or set(source)
+        or set(source) - {"failurePolicy"}
         != {
             "kind",
             "value",
@@ -413,9 +476,11 @@ def _validated_proxy_export(value: Any, instance_id: str) -> dict[str, Any]:
     ):
         return _proxy_failure("daemon_response_invalid")
     try:
+        if "failurePolicy" in source and _failure_policy(source["failurePolicy"]) is None:
+            return _proxy_failure("daemon_response_invalid")
         if not source["value"] or len(source["value"].encode("utf-8")) > PROXY_MAX_SOURCE_BYTES:
             return _proxy_failure("daemon_response_invalid")
-    except UnicodeError:
+    except (UnicodeError, ValueError, TypeError):
         return _proxy_failure("daemon_response_invalid")
     return value
 
@@ -1349,6 +1414,7 @@ class DaemonClient:
         udp_allowed: bool = True,
         allow_insecure_http: bool = False,
         ipv6_allowed: bool = True,
+        failure_policy: Any = _UNSET_PROXY_FAILURE_POLICY,
     ) -> dict[str, Any]:
         if (
             kind not in ("endpoint", "uri_list", "clash", "subscription")
@@ -1371,6 +1437,12 @@ class DaemonClient:
                 if source_size > PROXY_MAX_SOURCE_BYTES
                 else "source_invalid"
             )
+        policy_fields = {}
+        if failure_policy is not _UNSET_PROXY_FAILURE_POLICY:
+            try:
+                policy_fields["failurePolicy"] = _failure_policy(failure_policy)
+            except (ValueError, TypeError):
+                return _proxy_failure("invalid_request_schema")
         result = self._proxy_request(
             "POST",
             "/proxy/source",
@@ -1382,6 +1454,7 @@ class DaemonClient:
                 "udpAllowed": udp_allowed,
                 "allowInsecureHttp": allow_insecure_http,
                 "ipv6Allowed": ipv6_allowed,
+                **policy_fields,
             },
         )
         if result.get("ok") is not True:

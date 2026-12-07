@@ -9,6 +9,7 @@ import signal
 import shlex
 import subprocess
 import json
+import math
 import lzma
 import re
 import shutil
@@ -22,7 +23,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import tempfile
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Mapping, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Optional
 
 from .artifacts import (
     CONSUMER_TARGETS,
@@ -31,6 +32,7 @@ from .artifacts import (
     ArtifactOutput,
     ArtifactRecord,
     ArtifactSnapshot,
+    PROFILE_RUNTIME_TARGETS,
 )
 from .config import (
     InstanceContext,
@@ -53,6 +55,7 @@ from .device_identity import (
     RegenerationJournal,
     public_identity_state,
     stable_identity_digest,
+    materialize_profile,
 )
 from .google_services import (
     GOOGLE_LABEL_DATA_COMPAT,
@@ -74,6 +77,7 @@ from .google_services import (
     expected_binding_identity,
     factory_components,
     load_release_spec,
+    parse_google_resource_args,
     public_binding,
     quick_validate_assets,
     resolve_google_runtime_spec,
@@ -90,6 +94,8 @@ from .storage import (
     public_storage_state,
 )
 from .runtime_image import RuntimeImageBuilder
+from .graphics import RendererOverlay, RootfsGraphicsOverlay, renderer_environment, CONTROL as _RENDERER_CONTROL, LIBRARY_OUTPUT as _RENDERER_LIBRARY_OUTPUT, MANIFEST_OUTPUT as _RENDERER_MANIFEST_OUTPUT
+from .cold_profile import apply_boot_command, selected_base_profile, normalize_cold_profile, expected_properties, profile_digest
 from .protection import SharedProtectionManager
 from .process import run_bounded
 from .operation_lock import instance_operation_lock as _instance_operation_lock
@@ -97,9 +103,18 @@ from .util import bounded_timeout, host_info, run, validate_release_version, whi
 
 
 _DAEMON_TRANSPORT_TIMEOUT_SECONDS = 30.0
+_DAEMON_START_TRANSPORT_TIMEOUT_SECONDS = 120.0
 _ROOTD_PROVISION_TIMEOUT_SECONDS = 30.0
 _BOOTSTRAP_SEQUENCE_TIMEOUT_SECONDS = 300.0
 _SOFT_REBOOT_TIMEOUT_SECONDS = 180.0
+
+
+def _rootfs_graphics_selected(manager: Any) -> bool:
+    from . import graphics_patch
+
+    root = getattr(getattr(manager, "context", None), "project_root", None)
+    state_root = getattr(getattr(manager, "context", None), "state_root", None)
+    return root is not None and state_root is not None and graphics_patch.enabled(root, state_root / "graphics-patch")
 _ROOTD_REMOTE_PATH = "/data/local/tmp/xenoid-rootd"
 _ROOTD_LEGACY_PATH = "/data/local/tmp/.netd-helper"
 _ROOTD_RUN_DIRECTORY = "/data/local/tmp/xenoid-rootd-run"
@@ -132,6 +147,7 @@ _CONVERGENCE_REMOTE_ARTIFACTS = {
     "profile": ("native/xenoid-profile/xenoid-profile", "/data/local/tmp/xenoid-profile-helper", 0o755),
     "rootd": ("native/xenoid-rootd/xenoid-rootd-arm64", _ROOTD_REMOTE_PATH, 0o755),
     "netctl": ("native/xenoid-netctl/xenoid-netctl", "/data/local/tmp/xenoid-netctl", 0o755),
+    "rendererControl": ("native/xenoid-renderer/xenoid-renderer", _RENDERER_CONTROL, 0o755),
 }
 _CONVERGENCE_ACCEPTANCE_CHECKS = (
     "container",
@@ -141,6 +157,7 @@ _CONVERGENCE_ACCEPTANCE_CHECKS = (
     "boot",
     "daemon",
     "rootd",
+    "graphics",
     "location",
     "keybox",
     "camera",
@@ -414,7 +431,7 @@ class RuntimeManager:
         temporary = tempfile.TemporaryDirectory(prefix="xenoid-artifacts-")
         destination = Path(temporary.name)
         try:
-            builder = ArtifactBuilder(self.context.project_root)
+            builder = ArtifactBuilder(self.context.project_root, environment=renderer_environment(self.cfg))
             snapshot = builder.snapshot(consumer)
             builder.stage(snapshot, destination)
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
@@ -564,9 +581,10 @@ class RuntimeManager:
             self.context.project_root,
             self.docker_base_cmd(),
             self.docker_env(),
-            artifact_builder=ArtifactBuilder(self.context.project_root),
+            artifact_builder=ArtifactBuilder(self.context.project_root, environment=renderer_environment(self.cfg)),
             runner=self._run_runtime_image_command,
             engine_lock=self._runtime_image_engine_lock,
+            cold_profile=getattr(self.cfg, "cold_profile", None),
         )
 
     def _run_runtime_image_command(
@@ -1297,6 +1315,9 @@ cat >/dev/null
         }
 
     def image_protection_status(self) -> dict[str, Any]:
+        selected = getattr(getattr(self, "cfg", None), "cold_profile", None)
+        hardware = selected["build"]["hardware"] if selected is not None else "raven"
+        device = selected["build"]["device"] if selected is not None else "raven"
         command = (
             "test -x /system/bin/xenoid-prop-area && "
             "test -x /system/bin/xenoid-overlay-helper && "
@@ -1339,8 +1360,8 @@ cat >/dev/null
             "test \"$(getprop init.svc.vendor.keymaster-4-1)\" = running && "
             "test \"$(getprop init.svc.xenoid-sensorshal)\" = running && "
             "test \"$(getprop init.svc.vendor.camera-provider-aidl)\" = running && "
-            "test \"$(getprop ro.hardware)\" = raven && "
-            "test \"$(getprop ro.product.device)\" = raven && "
+            f"test \"$(getprop ro.hardware)\" = {shlex.quote(hardware)} && "
+            f"test \"$(getprop ro.product.device)\" = {shlex.quote(device)} && "
             "zygote_pid=$(pidof zygote64 | cut -d' ' -f1) && "
             "test -n \"$zygote_pid\" && "
             "grep -q ' /proc/cpuinfo ' /proc/$zygote_pid/mountinfo && "
@@ -2068,8 +2089,12 @@ cat >/dev/null
         backup_uuid: str = "",
         expected_rootfs_uuid: str = "",
     ) -> dict[str, Any]:
+        preserve_graphics_image = action == "preserve" and _rootfs_graphics_selected(self)
         try:
-            runtime_image = self.selected_runtime_image()
+            runtime_image = (
+                self.rootfs_graphics_image_selection()["selected"]
+                if preserve_graphics_image else self.selected_runtime_image()
+            )
         except (GoogleServicesError, InstanceError, OSError, RuntimeError, ValueError) as exc:
             return {
                 "ok": False,
@@ -2148,7 +2173,10 @@ cat >/dev/null
         except StorageError as exc:
             return {**result, **exc.as_dict(), "ok": False}
         try:
-            verified_runtime = self.selected_runtime_image(refresh=True)
+            verified_runtime = (
+                self.rootfs_graphics_image_selection(runtime_image)["selected"]
+                if preserve_graphics_image else self.selected_runtime_image(refresh=True)
+            )
         except (GoogleServicesError, InstanceError, OSError, RuntimeError, ValueError) as exc:
             return {
                 **result,
@@ -2170,6 +2198,28 @@ cat >/dev/null
         return result
 
     def _run_boot_identity_seed(self, boot_id: str) -> dict[str, Any]:
+        if getattr(self.cfg, "cold_profile", None) is not None:
+            try:
+                state = DeviceIdentityStore(self.context).load()
+                pending = state.get("pending") if isinstance(state, Mapping) else None
+                if not isinstance(pending, Mapping) or pending.get("bootId") != boot_id:
+                    return {"ok": False, "error": "device_boot_seed_target_mismatch"}
+                storage = StorageStateStore(self.context, self.lease).load()
+                data_uuid, rootfs_uuid = self._committed_storage_uuids(storage)
+                if data_uuid is None or rootfs_uuid is None:
+                    return {"ok": False, "error": "device_boot_seed_storage_unavailable"}
+                helper = self.context.project_root / "scripts" / "seed-profile-boot-id.py"
+                program = helper.read_text(encoding="utf-8")
+                payload = json.dumps({"volume": self.lease.volume_name, "labels": self.lease.owner_labels,
+                                      "dataUuid": data_uuid, "rootfsUuid": rootfs_uuid, "bootId": boot_id}, separators=(",", ":"))
+                script = "python3 -c " + shlex.quote(program) + " <<'XENOID_BOOT_ID_REQUEST'\n" + payload + "\nXENOID_BOOT_ID_REQUEST\n"
+                proc = self._engine_host_shell(script, timeout=900)
+                result = json.loads(proc.stdout)
+                if proc.returncode != 0 or not isinstance(result, dict) or result.get("ok") is not True:
+                    return {"ok": False, "error": result.get("error", "device_boot_seed_failed") if isinstance(result, dict) else "device_boot_seed_failed"}
+                return {"ok": True, "returncode": 0, "skipped": result.get("already") is True, "metadataPreserved": True}
+            except (IdentityError, StorageError, OSError, ValueError, TypeError):
+                return {"ok": False, "error": "device_boot_seed_failed"}
         script = self.context.project_root / "scripts" / "seed-boot-identity.sh"
         command = [str(script), self.lease.volume_name, boot_id]
         env = self.docker_env()
@@ -2193,10 +2243,26 @@ cat >/dev/null
         store = DeviceIdentityStore(self.context)
         try:
             state = store.load()
+            selected_profile = getattr(self.cfg, "cold_profile", None)
             if state is None:
+                if selected_profile is not None:
+                    return {"ok": False, "error": "device_identity_uninitialized"}
                 return {"ok": True, "skipped": True, "reason": "device_identity_uninitialized"}
+            if selected_profile is not None and state.get("active") is None:
+                storage = StorageStateStore(self.context, self.lease).load()
+                data_uuid, rootfs_uuid = self._committed_storage_uuids(storage)
+                if (not isinstance(storage, Mapping) or storage.get("state") != "committed"
+                        or storage.get("source") != "fresh" or state.get("pendingStable") is not None
+                        or data_uuid is None or rootfs_uuid is None):
+                    return {"ok": False, "error": "cold_profile_fresh_storage_required"}
             seeded = store.seed_next_boot()
-        except IdentityError as exc:
+            if selected_profile is not None and state.get("active") is None:
+                current = store.load()
+                profile = materialize_profile(selected_profile, current, seeded)
+                first = self._seed_fresh_profile_into_image(profile, data_uuid, rootfs_uuid)
+                if first.get("ok") is not True or first.get("alreadyInitialized") is not True:
+                    return first
+        except (IdentityError, StorageError) as exc:
             return exc.as_dict()
         result = self._run_boot_identity_seed(str(seeded["bootId"]))
         if not result.get("ok"):
@@ -2207,6 +2273,60 @@ cat >/dev/null
                 "imageAction": result,
             }
         return {"ok": True, "skipped": bool(result.get("skipped"))}
+
+    def _seed_fresh_profile_into_image(
+        self,
+        profile: Mapping[str, Any],
+        data_uuid: str,
+        rootfs_uuid: str,
+    ) -> dict[str, Any]:
+        """Publish the existing identity owner's first profile before create.
+
+        The caller is the ordinary create phase under the instance operation
+        lock. The engine helper independently verifies volume ownership, UUIDs,
+        absence of containers/mounts and fresh or identical partial data.
+        """
+        seed_timeout = bounded_timeout(900)
+        if seed_timeout is None:
+            seed_timeout = 900
+        if seed_timeout <= 0:
+            return {"ok": False, "error": "cold_profile_seed_timeout"}
+        seed_deadline = time.monotonic() + seed_timeout
+        helper = self.context.project_root / "scripts" / "seed-cold-profile.py"
+        try:
+            info = helper.lstat()
+            if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise ValueError("unsafe first-profile helper")
+            program = helper.read_text(encoding="utf-8")
+            payload = json.dumps({
+                "volume": self.lease.volume_name,
+                "labels": self.lease.owner_labels,
+                "dataUuid": data_uuid,
+                "rootfsUuid": rootfs_uuid,
+                "profile": dict(profile),
+            }, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            ssh = self.remote_docker_ssh_cmd()
+            if ssh:
+                command = [*ssh, shlex.join(["sudo", "-n", "python3", "-c", program])]
+            elif self.should_use_colima():
+                command = ["colima", "ssh", "--", "sudo", "-n", "python3", "-c", program]
+            else:
+                command = ["sudo", "-n", "python3", "-c", program]
+            result = run_bounded(
+                command, cwd=self.context.project_root, env=self.docker_env(),
+                input_bytes=payload, max_input_bytes=512 * 1024,
+                deadline=seed_deadline,
+                cancelled=self.cancellation_event, project_root=self.context.project_root,
+            )
+            response = json.loads(result.stdout_tail)
+            if (not result.ok or not isinstance(response, Mapping)
+                    or response.get("ok") is not True):
+                code = response.get("error") if isinstance(response, Mapping) else None
+                return {"ok": False, "error": code if isinstance(code, str) else "cold_profile_seed_failed"}
+            return {"ok": True, "profileSeeded": response.get("profileSeeded") is True,
+                    "alreadyInitialized": response.get("alreadyInitialized") is True, "skipped": False}
+        except (OSError, ValueError, TypeError):
+            return {"ok": False, "error": "cold_profile_seed_failed"}
 
     def _legacy_engine_record(self) -> Optional[dict[str, str]]:
         path = self.context.state_root / "legacy-engine.json"
@@ -3058,7 +3178,7 @@ cat >/dev/null
         }
 
     def _android_boot_command(self) -> list[str]:
-        return [
+        return apply_boot_command([
             "androidboot.redroid_width=1440",
             "androidboot.redroid_height=3120",
             "androidboot.redroid_dpi=560",
@@ -3069,7 +3189,7 @@ cat >/dev/null
             "androidboot.use_memfd=true",
             "androidboot.use_redroid_c2=1",
             "androidboot.mode=normal",
-        ]
+        ], getattr(self.cfg, "cold_profile", None))
 
     def docker_create_command(self) -> list[str]:
         dns_args = [
@@ -3101,6 +3221,7 @@ cat >/dev/null
             self.lease.mac_address,
             *dns_args,
             *self.cfg.extra_docker_args,
+            *(["--device=/dev/udmabuf:/dev/udmabuf:rw"] if _rootfs_graphics_selected(self) else []),
             *self.binder_volume_args(),
             self.effective_image(),
             *self._android_boot_command(),
@@ -3110,7 +3231,10 @@ cat >/dev/null
         self,
         args: list[str],
         timeout: float = 15,
+        user: Optional[str] = None,
     ) -> dict[str, Any]:
+        if user is not None and re.fullmatch(r"[0-9]+:[0-9]+", user) is None:
+            return {"ok": False, "error": "docker_exec_user_invalid"}
         if which("docker") is None:
             return {"ok": False, "error": "docker not found"}
         deadline = time.monotonic() + max(0.0, timeout)
@@ -3124,12 +3248,119 @@ cat >/dev/null
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"ok": False, "error": "docker_exec_timeout"}
-        cmd = [*self.docker_base_cmd(), "exec", container["Id"], *args]
+        cmd = [*self.docker_base_cmd(), "exec", *(["--user", user] if user else []), container["Id"], *args]
         try:
             proc = run(cmd, timeout=remaining, env=self.docker_env())
         except Exception as e:
             return {"ok": False, "error": str(e), "command": cmd}
         return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "command": cmd}
+
+    def _ensure_initial_boot_ui_defaults(
+        self,
+        expected_container_id: str,
+        *,
+        timeout: float,
+    ) -> dict[str, Any]:
+        """Initialize one supported UI default before managed boot windows.
+
+        This is an explicit lifecycle writer, never a status/getter hook.
+        SettingsProvider owns persistence and its normal observer notification.
+        An already allocated base/launcher window may precede provider access;
+        only a real cold ordering test can qualify that first-boot boundary.
+        """
+        if getattr(self.cfg, "cold_profile", None) is None:
+            return {"ok": True, "skipped": True}
+        if (re.fullmatch(r"[0-9a-f]{64}", expected_container_id or "") is None
+                or type(timeout) not in (int, float) or not math.isfinite(timeout)
+                or timeout <= 0):
+            return {"ok": False, "error": "boot_ui_defaults_budget_invalid"}
+        budget = bounded_timeout(timeout)
+        if budget is None or budget <= 0:
+            return {"ok": False, "error": "boot_ui_defaults_timeout"}
+        deadline = time.monotonic() + budget
+        binding = None
+        attempts = 0
+        write_attempted = False
+
+        def cancelled() -> bool:
+            event = getattr(self, "cancellation_event", None)
+            return bool(event is not None and callable(getattr(event, "is_set", None))
+                        and event.is_set())
+
+        def remaining() -> float:
+            if cancelled():
+                raise RuntimeError("boot_ui_defaults_cancelled")
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise RuntimeError("boot_ui_defaults_timeout")
+            return min(2.0, value)
+
+        def current() -> tuple[Any, ...]:
+            owned, _ = self._owned_container_record(timeout=remaining())
+            state = owned.get("State") if isinstance(owned, Mapping) else None
+            if (not isinstance(state, Mapping) or owned.get("Id") != expected_container_id
+                    or state.get("Running") is not True or type(state.get("Pid")) is not int
+                    or state["Pid"] <= 1):
+                raise RuntimeError("convergence_state_conflict")
+            return owned["Id"], owned.get("Image"), state["Pid"], state.get("StartedAt")
+
+        def invoke(operation: str, *values: str) -> Any:
+            nonlocal binding
+            before = current()
+            if binding is None:
+                binding = before
+            if before != binding:
+                raise RuntimeError("convergence_state_conflict")
+            # Never re-resolve a mutable name between the fence and exec.
+            response = run([
+                *self.docker_base_cmd(), "exec", expected_container_id,
+                "/system/bin/cmd", "settings", "--user", "0", operation,
+                "secure", "immersive_mode_confirmations", *values,
+            ], timeout=remaining(), env=self.docker_env())
+            if current() != binding:
+                raise RuntimeError("convergence_state_conflict")
+            return response
+
+        while time.monotonic() < deadline:
+            attempts += 1
+            try:
+                value = invoke("get")
+                if value.returncode == 0:
+                    saved = value.stdout.strip()
+                    if saved == "confirmed":
+                        return {"ok": True, "changed": False, "readbackVerified": True,
+                                "user": 0, "attempts": attempts}
+                    if saved not in ("", "null"):
+                        return {"ok": False, "error": "boot_ui_defaults_unexpected_value"}
+                    write_attempted = True
+                    written = invoke("put", "confirmed")
+                    if written.returncode != 0:
+                        return {"ok": False, "error": "boot_ui_defaults_write_failed"}
+                    readback = invoke("get")
+                    if readback.returncode != 0 or readback.stdout.strip() != "confirmed":
+                        return {"ok": False, "error": "boot_ui_defaults_readback_failed"}
+                    return {"ok": True, "changed": True, "readbackVerified": True,
+                            "user": 0, "attempts": attempts}
+            except RuntimeError as exc:
+                if str(exc) in {"convergence_state_conflict", "boot_ui_defaults_cancelled",
+                                "boot_ui_defaults_timeout"}:
+                    return {"ok": False, "error": str(exc)}
+            except Exception:
+                if write_attempted:
+                    return {"ok": False, "error": "boot_ui_defaults_write_unverified"}
+                # Provider/transport startup can precede the supported command.
+                # Retry only this fixed setting under the original deadline.
+                pass
+            try:
+                delay = min(1.0, remaining())
+                event = getattr(self, "cancellation_event", None)
+                if event is not None and callable(getattr(event, "wait", None)):
+                    event.wait(delay)
+                else:
+                    time.sleep(delay)
+            except RuntimeError as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": "boot_ui_defaults_timeout", "attempts": attempts}
 
     def docker_wait_boot(self, timeout_sec: int = 120) -> dict[str, Any]:
         """Wait for Android boot via docker exec; independent of adb state."""
@@ -3386,6 +3617,16 @@ cat >/dev/null
             or not isinstance(network_settings, dict)
         ):
             return False
+        resource_limits: dict[str, int] = {}
+        extra_args = getattr(self.cfg, "extra_docker_args", ())
+        if extra_args and getattr(self.cfg, "google_services_provider", PROVIDER_NONE) != PROVIDER_NONE:
+            try:
+                resource_limits = parse_google_resource_args(extra_args)
+            except GoogleServicesError:
+                return False
+        if any(type(host_config.get(key)) is not int or host_config[key] != value
+               for key, value in resource_limits.items()):
+            return False
         restart_policy = host_config.get("RestartPolicy")
         port_bindings = host_config.get("PortBindings")
         adb_bindings = (
@@ -3459,6 +3700,12 @@ cat >/dev/null
             and config.get("Cmd") == self._android_boot_command()
             and host_config.get("AutoRemove") is False
             and host_config.get("Privileged") is True
+            and (not _rootfs_graphics_selected(self) or any(
+                device.get("PathOnHost") == "/dev/udmabuf"
+                and device.get("PathInContainer") == "/dev/udmabuf"
+                and "r" in device.get("CgroupPermissions", "")
+                and "w" in device.get("CgroupPermissions", "")
+                for device in (host_config.get("Devices") or []) if isinstance(device, dict)))
             and isinstance(restart_policy, dict)
             and restart_policy.get("Name") == "no"
             and host_config.get("NetworkMode") == self.lease.network_name
@@ -3641,6 +3888,170 @@ cat >/dev/null
             for index in range(len(source)):
                 source[index] = 0
 
+    def proxy_failure_policy(self) -> dict[str, Any]:
+        """Read the validated policy on the selected engine host, not the CLI host."""
+        prepared = self.proxy_prerequisite()
+        if prepared.get("ok") is not True:
+            return prepared
+        return self._proxy_root_json("failure-policy")
+
+    def _proxy_bootstrap_binding(self, state: Mapping[str, Any], intent: Mapping[str, Any]) -> None:
+        """Prove the same fresh final runtime before any bootstrap publication."""
+        from .proxy_bootstrap import ProxyBootstrapError
+
+        def need(ok: bool) -> None:
+            if not ok:
+                raise ProxyBootstrapError("proxy_bootstrap_binding_conflict")
+
+        need(state.get("instanceId") == intent["instanceId"] == self.context.instance_id
+             and state.get("oldContainerId") is None)
+        storage = StorageStateStore(self.context, self.lease).load()
+        need(isinstance(storage, Mapping) and storage.get("state") == "committed"
+             and storage.get("source") == "fresh" and storage.get("instanceId") == self.context.instance_id
+             and storage.get("resourceTag") == self.context.resource_tag
+             and storage.get("filesystemUuid") == intent["dataUuid"])
+        owned, _ = self._owned_container_record(timeout=8)
+        need(isinstance(owned, Mapping) and self._container_has_lease_owner(owned)
+             and owned.get("Id") == state.get("newContainerId")
+             and owned.get("State", {}).get("Running") is True)
+        labels = owned.get("Config", {}).get("Labels", {})
+        need(labels.get(_RUNTIME_INPUT_LABEL) == state.get("selectedImageInputSha256")
+             and labels.get(_RUNTIME_BOOT_INPUT_LABEL) == state.get("selectedImageBootInputSha256"))
+        network, _ = self._inspect_docker_object("network", self.lease.network_name, timeout=8)
+        volume, _ = self._inspect_docker_object("volume", self.lease.volume_name, timeout=8)
+        need(isinstance(network, dict) and self._network_matches_lease(network)
+             and isinstance(volume, dict) and self._volume_matches_lease(volume))
+
+    def _proxy_bootstrap_export_matches(
+        self, client: Any, status: Mapping[str, Any], intent: Mapping[str, Any]
+    ) -> bool:
+        """Inspect the authenticated admin export without retaining source text."""
+        exported = client.proxy_export()
+        source = exported.get("source") if isinstance(exported, dict) else None
+        try:
+            bootstrap = client.bootstrap_status()
+            return bool(
+                isinstance(source, dict) and exported.get("ok") is True
+                and exported.get("instanceId") == status.get("instanceId") == self.context.instance_id
+                and exported.get("generation") == status.get("generation")
+                and exported.get("enabled") is status.get("enabled") is intent["enabled"]
+                and status.get("configured") is True and status.get("stateReadable") is True
+                and isinstance(bootstrap, dict) and isinstance(status.get("runtimeEpoch"), str)
+                and status.get("runtimeEpoch") and bootstrap.get("runtimeEpoch") == status.get("runtimeEpoch")
+                and isinstance(source.get("value"), str)
+                and hashlib.sha256(source["value"].encode("utf-8")).hexdigest() == intent["sourceSha256"]
+                and source.get("kind") == intent["kind"] and source.get("selectedNode") == intent["selectedNode"]
+                and all(source.get(key) is intent[key] for key in ("udpAllowed", "ipv6Allowed", "allowInsecureHttp"))
+                and source.get("failurePolicy") == status.get("failurePolicy") == intent["failurePolicy"]
+            )
+        finally:
+            if isinstance(source, dict):
+                source.clear()
+            if isinstance(exported, dict):
+                exported.clear()
+
+    def recover_proxy_bootstrap_checkpoint(
+        self, journal_state: Mapping[str, Any], observation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Recover only a proven initial desired-state commit, never route readiness."""
+        from .convergence import ConvergenceJournal
+        from .proxy_bootstrap import ProxyBootstrapError, read_source, validate_intent
+
+        try:
+            raw = journal_state.get("proxyBootstrap")
+            if raw is None:
+                return {"ok": True, "recovered": False}
+            intent = validate_intent(raw)
+            if intent["phase"] == "applied":
+                return {"ok": True, "recovered": False}
+            generation = observation.get("components", {}).get("proxy", {}).get("generation")
+            if generation is None or generation == journal_state.get("proxyGeneration"):
+                return {"ok": True, "recovered": False}
+            self._proxy_bootstrap_binding(journal_state, intent)
+            read_source(intent)
+            expected = journal_state.get("proxyGeneration")
+            expected = 0 if expected is None else expected
+            if type(generation) is not int or generation != expected + 1:
+                raise ProxyBootstrapError("proxy_bootstrap_generation_conflict")
+            client = self.daemon_client()
+            status = client.proxy_status()
+            if status.get("generation") != generation or not self._proxy_bootstrap_export_matches(client, status, intent):
+                raise ProxyBootstrapError("proxy_bootstrap_source_conflict")
+            journal = ConvergenceJournal.for_manager(self)
+            if journal.load() != dict(journal_state):
+                raise ProxyBootstrapError("proxy_bootstrap_journal_conflict")
+            journal.checkpoint_proxy_bootstrap(generation)
+            return {"ok": True, "recovered": True}
+        except ProxyBootstrapError as exc:
+            self.proxy_quarantine()
+            return self._proxy_failure(exc.code)
+        except Exception:
+            self.proxy_quarantine()
+            return self._proxy_failure("proxy_bootstrap_checkpoint_failed")
+
+    def _reconcile_initial_proxy_bootstrap(self, client: Any, controller: Any) -> Optional[dict[str, Any]]:
+        """Import the authorized initial source while the startup DROP remains."""
+        from .convergence import ConvergenceJournal
+        from .daemon_client import proxy_routing_ready
+        from .proxy_bootstrap import ProxyBootstrapError, read_source, validate_intent
+
+        journal = ConvergenceJournal.for_manager(self)
+        state = journal.load()
+        if not isinstance(state, dict) or state.get("proxyBootstrap") is None:
+            return None
+        intent = validate_intent(state["proxyBootstrap"])
+        if intent["phase"] == "applied":
+            # The one initial publication is complete. Later explicit admin
+            # choices are owned by the normal desired-state controller.
+            return None
+        applied = False
+        try:
+            guarded = controller._quarantine_for_mutation()
+            if guarded.get("ok") is not True:
+                return guarded
+            self._proxy_bootstrap_binding(state, intent)
+            value = read_source(intent)
+            host = self.proxy_failure_policy()
+            if host.get("ok") is not True or host.get("failurePolicy") != intent["failurePolicy"]:
+                raise ProxyBootstrapError("proxy_bootstrap_policy_conflict")
+            status = client.proxy_status()
+            if status.get("ok") is not True or status.get("stateReadable") is not True:
+                raise ProxyBootstrapError("proxy_bootstrap_state_unavailable")
+            if status.get("configured") is True:
+                if not self._proxy_bootstrap_export_matches(client, status, intent):
+                    raise ProxyBootstrapError("proxy_bootstrap_source_conflict")
+            elif (status.get("configured") is False and status.get("enabled") is False
+                  and status.get("generation") == 0 and self._pending_proxy_restore is None):
+                self._pending_proxy_restore = (intent["kind"], bytearray(value.encode("utf-8")), intent["enabled"], intent["selectedNode"],
+                    intent["udpAllowed"], intent["allowInsecureHttp"], intent["ipv6Allowed"])
+            else:
+                raise ProxyBootstrapError("proxy_bootstrap_source_conflict")
+            restored = self._restore_proxy_desired_after_update(controller)
+            if restored.get("ok") is not True:
+                return restored
+            result = controller.reconcile_desired()
+            routing_proven = proxy_routing_ready(result) if intent["enabled"] else (
+                result.get("phase") == "off" and result.get("enabled") is False
+                and result.get("structuralApplied") is True and result.get("dataPlaneVerified") is True
+                and result.get("agentAbsent") is True and result.get("routingAbsent") is True)
+            if result.get("ok") is not True or not routing_proven:
+                return result if result.get("ok") is not True else self._proxy_failure("proxy_bootstrap_route_unverified")
+            read_source(intent)
+            self._proxy_bootstrap_binding(state, intent)
+            current = client.proxy_status()
+            if current.get("generation") != result.get("generation") or not self._proxy_bootstrap_export_matches(client, current, intent):
+                raise ProxyBootstrapError("proxy_bootstrap_source_conflict")
+            journal.apply_proxy_bootstrap(result["generation"])
+            applied = True
+            return result
+        except ProxyBootstrapError as exc:
+            return self._proxy_failure(exc.code)
+        finally:
+            # Failure never traverses the disabled/direct reconciliation path.
+            if not applied:
+                self._discard_pending_proxy_restore()
+                self.proxy_quarantine()
+
     def reconcile_proxy_desired(self) -> dict[str, Any]:
         """Converge this instance's daemon desired state before runtime acceptance."""
         try:
@@ -3654,6 +4065,10 @@ cat >/dev/null
                 self,
                 client,
             )
+            with controller._mutation_scope():
+                initial = self._reconcile_initial_proxy_bootstrap(client, controller)
+            if initial is not None:
+                return initial
             status = client.proxy_status()
             if status.get("stateReadable") is False:
                 code = status.get("stateError")
@@ -4426,9 +4841,11 @@ cat >/dev/null
         release = self.adb(["shell", "getprop", "ro.build.version.release"])
         abilist = self.adb(["shell", "getprop", "ro.product.cpu.abilist"])
         product = self.adb(["shell", "getprop", "ro.build.product"])
+        selected = getattr(getattr(self, "cfg", None), "cold_profile", None)
+        expected_product = selected["build"]["product"] if selected is not None else "raven"
         platform_ok = (
             str(release.get("stdout") or "").strip() == "13"
-            and str(product.get("stdout") or "").strip() == "raven"
+            and str(product.get("stdout") or "").strip() == expected_product
             and str(abilist.get("stdout") or "").strip() == "arm64-v8a"
         )
         ok = bool(package_ok and platform_ok)
@@ -4457,6 +4874,7 @@ cat >/dev/null
     _EXIT_REASONS_IGNORE = {
         "EXIT_SELF",
         "LOW_MEMORY",
+        "PERMISSION_CHANGE",
         "USER_REQUESTED",
         "USER_STOPPED",
         "OTHER",
@@ -4473,6 +4891,7 @@ cat >/dev/null
         "DEPENDENCY_DIED",
     }
     _EXIT_REASON_BY_CODE = {
+        0: "UNKNOWN",
         1: "EXIT_SELF",
         2: "SIGNALED",
         3: "LOW_MEMORY",
@@ -4480,6 +4899,7 @@ cat >/dev/null
         5: "CRASH_NATIVE",
         6: "ANR",
         7: "INITIALIZATION_FAILURE",
+        8: "PERMISSION_CHANGE",
         9: "EXCESSIVE_RESOURCE_USAGE",
         10: "USER_REQUESTED",
         11: "USER_STOPPED",
@@ -4750,6 +5170,12 @@ cat >/dev/null
 
     @staticmethod
     def _parse_exit_timestamp(value: str, tz_offset: str) -> Optional[float]:
+        # Android formats exit-info dates with the device locale's decimal
+        # digits. strptime does not consistently accept those digits, although
+        # the exit-info shape parser does. Normalize only Nd timestamp digits;
+        # keep separators, timezone handling and all history filters unchanged.
+        import unicodedata
+        value = "".join(str(unicodedata.decimal(char)) if char.isdecimal() else char for char in value)
         match = re.fullmatch(r"([+-])(\d{2})(\d{2})", tz_offset or "")
         offset = 0
         if match:
@@ -4780,18 +5206,34 @@ cat >/dev/null
         records = self._parse_exit_info(payload, packages)
         if records is None or len(records) > 32:
             return unavailable
+        # A container keeps the host kernel's uptime across Android soft
+        # reboots. Exit records from a previous Android userspace must not
+        # permanently poison a healthy new boot. Pin the current system_server
+        # process on both sides of the guest-clock sample; never erase history
+        # or accept a boot boundary that cannot be independently read back.
+        server_before = self._microg_process_identity("system_server")
+        ticks_output = self._adb_shell_text(["getconf", "CLK_TCK"], timeout=10)
         uptime_output = self._adb_shell_text(["cat", "/proc/uptime"], timeout=10)
         epoch_output = self._adb_shell_text(["date", "+%s"], timeout=10)
         zone_output = self._adb_shell_text(["date", "+%z"], timeout=10)
-        if not uptime_output or not epoch_output:
+        server_after = self._microg_process_identity("system_server")
+        if (server_before is None or server_after != server_before
+                or not ticks_output or not uptime_output or not epoch_output):
             return unavailable
         try:
+            ticks_per_second = int(ticks_output.strip())
             uptime_seconds = float(uptime_output.split()[0])
             now_seconds = int(epoch_output.strip())
-        except (ValueError, IndexError):
+            start_ticks = server_before[1]
+            if (ticks_per_second <= 0 or type(start_ticks) is not int or start_ticks <= 0
+                    or not 0 <= uptime_seconds < float("inf") or now_seconds <= 0
+                    or start_ticks / ticks_per_second > uptime_seconds + 1):
+                return unavailable
+            boot_epoch = now_seconds - uptime_seconds + start_ticks / ticks_per_second
+        except (ValueError, IndexError, TypeError, OverflowError, ZeroDivisionError):
             return unavailable
-        boot_epoch = now_seconds - uptime_seconds
         relevant: dict[str, list[dict[str, Any]]] = {package: [] for package in packages}
+        unknown_exit_count = 0
         for record in records:
             package = record["package"]
             if package not in relevant:
@@ -4802,23 +5244,35 @@ cat >/dev/null
             timestamp = self._parse_exit_timestamp(record["timestamp"], (zone_output or "").strip())
             if timestamp is None:
                 return unavailable
-            if timestamp < boot_epoch - 60:
+            # Guest date has one-second precision. Keep boundary-adjacent
+            # records rather than classifying a fresh ANR as an old one.
+            if timestamp > now_seconds + 1:
+                return unavailable
+            if reason == "UNKNOWN":
+                unknown_exit_count += 1
+            if timestamp < boot_epoch - 1:
                 continue
             relevant[package].append({"reason": reason, "timestamp": timestamp})
-        now = time.time()
+        history_details = {"unknownExitCount": unknown_exit_count} if unknown_exit_count else {}
+        now = now_seconds
         for package, entries in relevant.items():
             crash_recent = 0
             for entry in entries:
                 reason = entry["reason"]
+                if reason == "UNKNOWN":
+                    # Android recorded a valid exit without a known cause.
+                    # Preserve that observation; it proves neither a crash nor
+                    # malformed exit-info data.
+                    continue
                 if reason in self._EXIT_REASONS_IGNORE:
                     continue
                 if reason in self._EXIT_REASONS_FAIL_ONCE:
-                    return {"ok": False, "code": "google_services_process_unstable", "detail": f"{package}:{reason}"}
+                    return {"ok": False, "code": "google_services_process_unstable", "detail": f"{package}:{reason}", **history_details}
                 if reason in self._EXIT_REASONS_CRASH_CLASS and now - entry["timestamp"] <= 600:
                     crash_recent += 1
             if crash_recent >= 2:
-                return {"ok": False, "code": "google_services_process_unstable", "detail": f"{package}:crashLoop"}
-        return {"ok": True, "code": None, "detail": None}
+                return {"ok": False, "code": "google_services_process_unstable", "detail": f"{package}:crashLoop", **history_details}
+        return {"ok": True, "code": None, "detail": None, **history_details}
 
     def _microg_process_identity(self, process: str) -> Optional[tuple[int, int]]:
         pid_output = self._adb_shell_text(["pidof", process], timeout=10)
@@ -4855,6 +5309,8 @@ cat >/dev/null
         )
         if history.get("ok") is not True:
             return history
+        history_details = ({"unknownExitCount": history["unknownExitCount"]}
+                           if "unknownExitCount" in history else {})
         store_state = "dormant"
         store_identity = self._microg_process_identity("com.android.vending")
         if store_identity is not None:
@@ -4874,8 +5330,8 @@ cat >/dev/null
             enabled = components.get("playStoreSeed", {}).get("enabled") is True
             if receivers is None or "com.android.vending" not in receivers or not enabled:
                 store_state = "failed"
-                return {**unstable, "detail": "playStoreDormantInvalid"}
-        return {"ok": True, "code": None, "detail": None, "playStoreState": store_state}
+                return {**unstable, "detail": "playStoreDormantInvalid", **history_details}
+        return {"ok": True, "code": None, "detail": None, "playStoreState": store_state, **history_details}
 
     def _google_live_runtime_image(
         self, spec: Optional[ReleaseSpec]
@@ -5225,6 +5681,217 @@ cat >/dev/null
             "rootfsUuid": rootfs_uuid,
         }
 
+    def rootfs_graphics_patch_identity(self) -> Optional[str]:
+        from . import graphics_patch
+
+        if not _rootfs_graphics_selected(self):
+            return None
+        if (
+            host_info()["system"] != "Linux"
+            or os.geteuid() != 0
+            or self.should_use_colima()
+            or getattr(self.cfg, "graphics_backend", "angle") != "angle"
+        ):
+            raise graphics_patch.GraphicsPatchError("graphics_patch_engine_unsupported")
+        endpoint = run(
+            [*self.docker_base_cmd(), "context", "inspect", self.effective_docker_context(),
+             "--format", "{{.Endpoints.docker.Host}}"],
+            timeout=15, env=self.docker_env(),
+        )
+        if endpoint.returncode != 0 or endpoint.stdout.strip() != "unix:///var/run/docker.sock":
+            raise graphics_patch.GraphicsPatchError("graphics_patch_engine_unsupported")
+        node = Path("/dev/udmabuf")
+        try:
+            if node.is_symlink() or not stat.S_ISCHR(node.stat().st_mode):
+                raise OSError
+            descriptor = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+            os.close(descriptor)
+        except OSError:
+            raise graphics_patch.GraphicsPatchError("graphics_patch_udmabuf_unavailable") from None
+        return str(graphics_patch.preflight(self.context.project_root)["patchId"])
+
+    def rootfs_graphics_image_selection(
+        self,
+        image_record: Optional[Mapping[str, Any]] = None,
+        *,
+        desired_record: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Retain the verified current image when only compatible daemon bytes differ."""
+        from . import graphics_patch
+
+        self.ensure_instance_lease()
+        container, error = self._owned_container_record()
+        if container is None and error != "instance container does not exist":
+            raise graphics_patch.GraphicsPatchError("graphics_patch_image_ownership_conflict")
+        volume, _ = self._inspect_docker_object("volume", self.lease.volume_name)
+        state = StorageStateStore(self.context, self.lease).load()
+        if not isinstance(volume, Mapping) or not self._volume_matches_lease(volume) or not isinstance(state, Mapping) or state.get("state") != "committed":
+            raise graphics_patch.GraphicsPatchError("graphics_patch_storage_unavailable")
+        candidate = image_record
+        if candidate is None and container is not None:
+            image, inspected = self._inspect_docker_object("image", str(container.get("Image") or ""))
+            labels = ((image.get("Config") or {}).get("Labels") or {}) if isinstance(image, Mapping) else {}
+            current_input = labels.get(_RUNTIME_INPUT_LABEL)
+            if inspected.returncode != 0 or not isinstance(current_input, str):
+                raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_unavailable")
+        else:
+            candidate = candidate or self._selected_runtime_image
+            if candidate is None:
+                from .convergence import ConvergenceJournal
+
+                pending = ConvergenceJournal.for_manager(self).load()
+                plan = pending.get("plan") if isinstance(pending, Mapping) else None
+                seed = pending.get("bootSeedTarget") or {} if isinstance(pending, Mapping) else {}
+                if (
+                    not isinstance(plan, Mapping)
+                    or plan.get("rootfsGraphicsPatchId") != graphics_patch.manifest(self.context.project_root)["id"]
+                    or pending.get("regenerationTransactionId") is not None
+                    or (seed.get("dataUuid") or pending.get("observedDataUuid")) != state["filesystemUuid"]
+                    or (seed.get("rootfsUuid") or pending.get("observedRootfsUuid")) != state["rootfsFilesystemUuid"]
+                ):
+                    raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_unavailable")
+                candidate = {"inputSha256": pending.get("selectedImageInputSha256"),
+                             "bootInputSha256": pending.get("selectedImageBootInputSha256")}
+            current_input = candidate.get("inputSha256") if isinstance(candidate, Mapping) else None
+        if not isinstance(current_input, str) or _SHA256_PATTERN.fullmatch(current_input) is None:
+            raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_unavailable")
+        if desired_record is None:
+            targets, _records, snapshot = self._observe_artifact_records()
+            if targets or snapshot is None:
+                raise graphics_patch.GraphicsPatchError("graphics_patch_artifacts_unavailable")
+            desired, full_record, failure = self._observe_desired_runtime_image(
+                snapshot, selected_input_sha256=current_input,
+            )
+            if failure is not None:
+                raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_unavailable")
+        else:
+            desired = desired_record
+            full_record = self._runtime_image_builder().lookup(current_input)
+        if not isinstance(full_record, Mapping) or not isinstance(desired, Mapping):
+            raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_unavailable")
+        if isinstance(candidate, Mapping) and any(
+            key in candidate and candidate.get(key) != full_record.get(key)
+            for key in ("inputSha256", "bootInputSha256", "imageId", "baseImageId", "derivedTag")
+        ):
+            raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_changed")
+        if (
+            full_record.get("bootInputSha256") != desired.get("bootInputSha256")
+            or full_record.get("baseImageId") != desired.get("baseImageId")
+            or self._runtime_seed_incompatibility(full_record, desired) is not None
+        ):
+            raise graphics_patch.GraphicsPatchError("graphics_patch_base_inputs_changed")
+        selected = self._select_convergence_image(full_record)
+        if container is not None and container.get("Image") != selected.get("imageId"):
+            raise graphics_patch.GraphicsPatchError("graphics_patch_image_binding_changed")
+        directory = Path(str(volume.get("Mountpoint") or ""))
+        marker = directory / "xenoid-rootfs.img.sha256"
+        if not directory.is_absolute() or graphics_patch._read(marker, 256).decode().strip() != selected["imageId"]:
+            raise graphics_patch.GraphicsPatchError("graphics_patch_base_image_mismatch")
+        return {"selected": selected, "desired": dict(desired)}
+
+    def resume_rootfs_graphics_patch(
+        self, *, journal_state: Optional[Mapping[str, Any]] = None,
+        regeneration_capability: Any = None,
+    ) -> dict[str, Any]:
+        """Recover an existing publication before storage observation needs its path."""
+        from . import graphics_patch
+
+        try:
+            if not graphics_patch.pending(self.context.project_root, self.context.state_root / "graphics-patch"):
+                return {"ok": True, "resumed": False}
+            regeneration = RegenerationJournal(self.context).load()
+            transaction = (regeneration_capability.get("transactionId")
+                           if isinstance(regeneration_capability, Mapping)
+                           else getattr(regeneration_capability, "transaction_id", None))
+            if regeneration_capability is not None and (
+                not isinstance(transaction, str) or re.fullmatch(r"[0-9a-f]{32}", transaction) is None
+            ):
+                return {"ok": False, "error": "device_regeneration_state_invalid"}
+            if regeneration is not None or transaction is not None:
+                if regeneration is None or regeneration.get("transactionId") != transaction:
+                    return {"ok": False, "error": "device_regeneration_state_invalid"}
+            container, error = self._owned_container_record()
+            if container is None and error != "instance container does not exist":
+                return {"ok": False, "error": "graphics_patch_image_ownership_conflict"}
+            if container is not None and (container.get("State") or {}).get("Running") is True:
+                return {"ok": False, "error": "graphics_patch_runtime_running"}
+            state = StorageStateStore(self.context, self.lease).load()
+            volume, _ = self._inspect_docker_object("volume", self.lease.volume_name)
+            if (not isinstance(state, Mapping) or state.get("state") != "committed"
+                    or not isinstance(volume, Mapping) or not self._volume_matches_lease(volume)):
+                return {"ok": False, "error": "graphics_patch_storage_unavailable"}
+            data = self._inspect_volume_image(volume)
+            if data.get("ok") is not True or data.get("filesystemUuid") != state["filesystemUuid"]:
+                return {"ok": False, "error": "graphics_patch_storage_unavailable"}
+            selection = self.rootfs_graphics_image_selection()
+            if journal_state is not None:
+                plan = journal_state.get("plan") or {}
+                seed = journal_state.get("bootSeedTarget") or {}
+                expected_ids = {journal_state.get(key) for key in
+                                ("oldContainerId", "seedContainerId", "newContainerId")} - {None}
+                if (plan.get("rootfsGraphicsPatchId") != self.rootfs_graphics_patch_identity()
+                        or container is not None and container.get("Id") not in expected_ids
+                        or journal_state.get("selectedImageInputSha256") != selection["selected"]["inputSha256"]
+                        or journal_state.get("selectedImageBootInputSha256") != selection["selected"]["bootInputSha256"]
+                        or (seed.get("dataUuid") or journal_state.get("observedDataUuid")) != state["filesystemUuid"]
+                        or (seed.get("rootfsUuid") or journal_state.get("observedRootfsUuid")) != state["rootfsFilesystemUuid"]):
+                    return {"ok": False, "error": "graphics_patch_convergence_binding_mismatch"}
+            return self._rootfs_graphics_patch("resume", selection=selection)
+        except (graphics_patch.GraphicsPatchError, IdentityError, StorageError, InstanceError) as error:
+            return {"ok": False, "error": error.code}
+        except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+            return {"ok": False, "error": "graphics_patch_observation_failed"}
+
+    def _rootfs_graphics_patch(
+        self, action: str = "verify", *, selection: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Bind an optional offline graphics patch to this lease's stored rootfs."""
+        from . import graphics_patch
+
+        try:
+            if action == "resume" and not graphics_patch.pending(
+                self.context.project_root, self.context.state_root / "graphics-patch"
+            ):
+                return {"ok": True, "resumed": False}
+            patch_id = self.rootfs_graphics_patch_identity()
+            if patch_id is None:
+                return {"ok": True, "selected": False}
+            volume, _ = self._inspect_docker_object("volume", self.lease.volume_name)
+            state = StorageStateStore(self.context, self.lease).load()
+            if (
+                not isinstance(volume, Mapping)
+                or not self._volume_matches_lease(volume)
+                or not isinstance(state, Mapping)
+                or state.get("state") != "committed"
+            ):
+                return {"ok": False, "selected": True, "error": "graphics_patch_storage_unavailable"}
+            mountpoint = volume.get("Mountpoint")
+            if not isinstance(mountpoint, str) or not mountpoint.startswith("/"):
+                return {"ok": False, "selected": True, "error": "graphics_patch_storage_unavailable"}
+            directory = Path(mountpoint)
+            base_image = (directory / "xenoid-rootfs.img.sha256").read_text().strip()
+            selected = selection or self.rootfs_graphics_image_selection()
+            expected = selected["selected"]["imageId"]
+            if base_image != expected:
+                return {"ok": False, "selected": True, "error": "graphics_patch_base_image_mismatch"}
+            if action in {"apply", "resume"}:
+                container, _ = self._owned_container_record()
+                if container is not None and (container.get("State") or {}).get("Running") is True:
+                    return {"ok": False, "selected": True, "error": "graphics_patch_runtime_running"}
+            operation = {"apply": graphics_patch.apply, "resume": graphics_patch.apply,
+                         "verify": graphics_patch.verify}[action]
+            return operation(
+                self.context.project_root,
+                directory / ROOTFS_IMAGE_NAME,
+                base_image,
+                state["rootfsFilesystemUuid"],
+                self.context.state_root / "graphics-patch",
+            )
+        except graphics_patch.GraphicsPatchError as error:
+            return {"ok": False, "selected": True, "error": error.code}
+        except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+            return {"ok": False, "selected": True, "error": "graphics_patch_observation_failed"}
+
     def create_owned_container(
         self,
         image_record: Optional[Mapping[str, Any]] = None,
@@ -5360,6 +6027,52 @@ cat >/dev/null
             },
         }
 
+    def _qa_host_vm_isolation(self, expected_container_id: str) -> dict[str, Any]:
+        """Keep optional Fleet QA's guest VM producer isolated before Android boot."""
+        import importlib.util
+        path = Path("/opt/xenoid-fleet/panel-scripts/qa_host_memory.py")
+        if not path.exists():
+            return {"ok": True, "skipped": "qa_host_vm_addon_not_installed"}
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                return {"ok": False, "error": "qa_host_vm_helper_invalid"}
+            spec = importlib.util.spec_from_file_location("xenoid_qa_host_vm", path)
+            if spec is None or spec.loader is None:
+                return {"ok": False, "error": "qa_host_vm_helper_unavailable"}
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            with self.instance_operation_lock(timeout_seconds=30):
+                return module.ensure_guest_guard(self, expected_container_id)
+        except Exception as exc:
+            code = str(exc)
+            return {"ok": False, "error": code if re.fullmatch(r"[a-z][a-z0-9_]{0,100}", code)
+                    else "qa_host_vm_isolation_failed"}
+
+    def _qa_memory_headroom(self, expected_container_id: str) -> dict[str, Any]:
+        """Apply an installed QA memory policy before waiting for Android boot."""
+        import importlib.util
+        path = Path("/opt/xenoid-fleet/panel-scripts/qa_resource_runtime.py")
+        if not path.exists():
+            return {"ok": True, "skipped": "qa_memory_addon_not_installed"}
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                return {"ok": False, "error": "qa_memory_helper_invalid"}
+            spec = importlib.util.spec_from_file_location("xenoid_qa_memory_headroom", path)
+            if spec is None or spec.loader is None:
+                return {"ok": False, "error": "qa_memory_helper_unavailable"}
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            with self.instance_operation_lock(timeout_seconds=30):
+                return module.ensure_configured_memory_headroom(self, expected_container_id)
+        except Exception as exc:
+            code = str(exc)
+            return {"ok": False, "error": code if re.fullmatch(r"[a-z][a-z0-9_]{0,100}", code)
+                    else "qa_memory_headroom_failed"}
+
     def start_owned_container(
         self,
         expected_container_id: Optional[str] = None,
@@ -5369,9 +6082,11 @@ cat >/dev/null
         allow_journaled_spec_drift: bool = False,
         expected_image_input_sha256: Optional[str] = None,
         expected_image_boot_input_sha256: Optional[str] = None,
+        allow_daemon_activity_launch: bool = False,
     ) -> dict[str, Any]:
         """Start one already-created container and establish bounded transports."""
         self.ensure_instance_lease()
+        graphics_selected = _rootfs_graphics_selected(self)
         container, error = self._owned_container_record()
         if container is None:
             return {
@@ -5471,6 +6186,29 @@ cat >/dev/null
             "containerId": container_id,
             "alreadyRunning": running,
         }
+        if graphics_selected and running:
+            patch = self._rootfs_graphics_patch()
+            if patch.get("ok") is not True:
+                return patch
+        if graphics_selected and not running:
+            # An interrupted graphics publication can leave the original at
+            # its backup path. Its owner must recover it before guard access.
+            patch = self._rootfs_graphics_patch("resume")
+            if patch.get("ok") is not True:
+                return patch
+        isolation = self._qa_host_vm_isolation(container_id)
+        result["hostMemoryIsolation"] = isolation
+        if isolation.get("ok") is not True:
+            return {**result, "ok": False, "error": isolation.get("error", "qa_host_vm_isolation_failed")}
+        if graphics_selected and not running:
+            # Normalize the original rootfs through the existing host guard
+            # before the graphics transaction captures its rollback image.
+            patch = self._rootfs_graphics_patch("apply")
+            if patch.get("ok") is not True:
+                return patch
+            patch = self._rootfs_graphics_patch()
+            if patch.get("ok") is not True:
+                return patch
         if not running:
             quarantine = self.proxy_bootstrap_quarantine()
             result["proxyQuarantine"] = quarantine
@@ -5540,6 +6278,15 @@ cat >/dev/null
                             "ok": False,
                             "error": "container_start_failed",
                         }
+        # A running systemd scope exists now. Persist its soft reclaim policy
+        # before statfs/readiness waits or any Google/app provisioning, including
+        # already-running and wait=False paths. Failure leaves the started
+        # container available for the existing journaled resume; never replay
+        # Docker start or silently claim that the policy is ready.
+        headroom = self._qa_memory_headroom(container_id)
+        result["memoryHeadroom"] = headroom
+        if headroom.get("ok") is not True:
+            return {**result, "ok": False, "error": headroom.get("error", "qa_memory_headroom_failed")}
         # Every create/start/recreate builds a fresh network namespace with
         # zeroed per-net state while the staged statfs leaf persists; replay
         # it before any readiness verdict. The kmod rejects writes until
@@ -5551,6 +6298,13 @@ cat >/dev/null
         if not wait:
             return result
         deadline = time.monotonic() + 300.0
+        if not running and getattr(self.cfg, "cold_profile", None) is not None:
+            result["bootUiDefaults"] = self._ensure_initial_boot_ui_defaults(
+                container_id, timeout=max(0.0, deadline - time.monotonic()),
+            )
+            if result["bootUiDefaults"].get("ok") is not True:
+                return {**result, "ok": False, "error": result["bootUiDefaults"].get(
+                    "error", "boot_ui_defaults_unavailable")}
         result["boot"] = self.docker_wait_boot(
             timeout_sec=max(1, int(deadline - time.monotonic())),
         )
@@ -5576,8 +6330,11 @@ cat >/dev/null
             return {**result, "ok": False, "error": "adb_wait_timeout"}
         result["daemonForward"] = self.forward_daemon_port(
             timeout=max(1.0, min(30.0, deadline - time.monotonic())),
+            expected_container_id=container_id,
         )
-        if result["daemonForward"].get("ok") is not True:
+        if (result["daemonForward"].get("ok") is not True
+                and result["daemonForward"].get("code") in {
+                    "daemon_forward_conflict", "daemon_forward_table_invalid", "daemon_transport_owner_changed"}):
             return {**result, "ok": False, "error": "daemon_forward_failed"}
         try:
             storage_state = StorageStateStore(self.context, self.lease).load()
@@ -5588,8 +6345,9 @@ cat >/dev/null
             # container must also establish the bounded daemon transport before
             # later phases observe daemon-owned state (storage sentinel, gates).
             result["daemonTransport"] = self.wait_daemon_transport(
-                max(1.0, min(120.0, deadline - time.monotonic())),
-                allow_activity_launch=False,
+                max(1.0, min(_DAEMON_START_TRANSPORT_TIMEOUT_SECONDS, deadline - time.monotonic())),
+                allow_activity_launch=allow_daemon_activity_launch,
+                expected_container_id=container_id,
             )
             if result["daemonTransport"].get("ok") is not True:
                 return {
@@ -5600,6 +6358,8 @@ cat >/dev/null
                         or "daemon_transport_timeout"
                     ),
                 }
+        elif result["daemonForward"].get("ok") is not True:
+            return {**result, "ok": False, "error": "daemon_forward_failed"}
         return result
 
     def ensure_regeneration_runtime(
@@ -5811,6 +6571,8 @@ cat >/dev/null
         *,
         expected_data_uuid: Optional[str] = None,
         operation_id: Optional[str] = None,
+        expected_seed_container_id: Optional[str] = None,
+        record_seed_container: Optional[Callable[[str], Mapping[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Create/start the one explicit fresh-data seed runtime."""
         try:
@@ -5847,14 +6609,35 @@ cat >/dev/null
         )
         if storage.get("ok") is not True:
             return storage
-        created = self.create_owned_container(
-            image_record=image_record,
-            expected_data_uuid=str(boot_seed_target.get("dataUuid") or "") or None,
-            expected_rootfs_uuid=str(boot_seed_target.get("rootfsUuid") or "") or None,
-            adopt_stopped_only=True,
-        )
+        if expected_seed_container_id is None:
+            created = self.create_owned_container(
+                image_record=image_record,
+                expected_data_uuid=str(boot_seed_target.get("dataUuid") or "") or None,
+                expected_rootfs_uuid=str(boot_seed_target.get("rootfsUuid") or "") or None,
+                adopt_stopped_only=True,
+            )
+        else:
+            # Only the convergence journal supplies this identity. A recorded
+            # seed may already be running after an interrupted transport wait;
+            # the general create/adoption path remains stopped-only.
+            owned, _ = self._owned_container_record()
+            if (not isinstance(owned, Mapping)
+                    or owned.get("Id") != expected_seed_container_id
+                    or not self._container_matches_lease(owned)):
+                return {"ok": False, "error": "convergence_state_conflict"}
+            created = {"ok": True, "alreadyCreated": True,
+                       "containerId": expected_seed_container_id}
         if created.get("ok") is not True:
             return created
+        if record_seed_container is not None:
+            # Persist creation before starting Android or waiting for its app.
+            # A failed checkpoint must leave the created container stopped.
+            try:
+                recorded = record_seed_container(str(created.get("containerId") or ""))
+                if recorded.get("seedContainerId") != created.get("containerId"):
+                    raise ValueError("seed checkpoint mismatch")
+            except Exception:
+                return {"ok": False, "error": "seed_runtime_checkpoint_failed"}
         quarantined = self.quarantine_proxy_for_lifecycle(
             expected_data_uuid,
             operation_id,
@@ -5864,6 +6647,12 @@ cat >/dev/null
         started = self.start_owned_container(
             expected_container_id=str(created.get("containerId") or ""),
             wait=True,
+            expected_image_input_sha256=str(image_record.get("inputSha256") or ""),
+            expected_image_boot_input_sha256=str(image_record.get("bootInputSha256") or ""),
+            # BOOT_COMPLETED delivery can trail sys.boot_completed by more
+            # than the transport budget. Use the existing owning bootstrap
+            # launch rather than depending on that asynchronous broadcast.
+            allow_daemon_activity_launch=True,
         )
         return {
             **started,
@@ -6186,6 +6975,115 @@ cat >/dev/null
         if state is None:
             return {"ok": False, "initialized": False}
         return {"ok": True, **public_identity_state(state)}
+
+    def cold_profile_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
+        """Observe the selected profile contract; never repair or launch code."""
+        selected = normalize_cold_profile(getattr(self.cfg, "cold_profile", None))
+        if selected is None:
+            return {"ok": True, "skipped": True}
+        properties = expected_properties(selected)
+        # The type enumeration proves actual key existence independently of
+        # user property values, which can contain forged-looking newlines.
+        # Filter both snapshots before bounded/redacted host transport.
+        property_pattern = r"^\[(" + "|".join(re.escape(name) for name in properties) + r")\]"
+        command = (
+            "xenoid_profile_types=$(getprop -T) || exit $?; "
+            "printf '%s\\n' \"$xenoid_profile_types\" | grep -E -- "
+            + shlex.quote(property_pattern) + " || exit $?; "
+            "printf '\\n__PROP_VALUES__\\n'; "
+            "xenoid_profile_props=$(getprop) || exit $?; "
+            "printf '%s\\n' \"$xenoid_profile_props\" | grep -E -- "
+            + shlex.quote(property_pattern) + " || exit $?"
+        )
+        command += (
+            "\nprintf '\\n__WM_SIZE__\\n'; wm size; "
+            "printf '\\n__WM_DENSITY__\\n'; wm density; "
+            "printf '\\n__MEMORY__\\n'; grep '^MemTotal:' /proc/meminfo; "
+            "printf '\\n__CPU__\\n'; grep -c '^processor' /proc/cpuinfo; "
+            "printf '\\n__INPUT__\\n'; /system/bin/xenoid-input status; "
+            "printf '\\n__BLUETOOTH__\\n'; d=/data/local/tmp/xenoid-profile; p=$d/bluetooth_address; "
+            "if [ -e \"$p\" ] || [ -L \"$p\" ]; then "
+            "if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -f \"$p\" ] && [ ! -L \"$p\" ] "
+            "&& { m=$(stat -c '%u:%g:%a' \"$d\"); [ \"$m\" = 0:0:700 ] || [ \"$m\" = 0:0:755 ]; } "
+            "&& [ \"$(stat -c '%u:%g:%a:%h' \"$p\")\" = 0:0:600:1 ] "
+            "&& [ \"$(stat -c '%s' \"$p\")\" = 18 ]; then "
+            "printf 'sidecar-state\\tvalid\\nsidecar\\t'; cat \"$p\"; "
+            "else printf 'sidecar-state\\tinvalid\\n'; fi; "
+            "else printf 'sidecar-state\\tabsent\\n'; fi; "
+            "printf 'persist\\t'; getprop persist.vendor.bt.rootcanal_mac_address; "
+            "printf 'controller\\t'; getprop vendor.bt.rootcanal_mac_address; "
+            "printf 'ready\\t'; getprop vendor.bt.xenoid_address_ready"
+        )
+        budget = max(0.1, min(timeout, 30.0))
+        deadline = time.monotonic() + budget
+        result = self.docker_exec(["sh", "-c", command], timeout=budget)
+        if time.monotonic() >= deadline or result.get("error") == "docker_exec_timeout":
+            return {"ok": False, "error": "cold_profile_observation_timeout"}
+        if result.get("ok") is not True:
+            return {"ok": False, "error": "cold_profile_observation_failed"}
+        text = str(result.get("stdout") or "")
+        try:
+            raw_props, tail = text.split("\n__WM_SIZE__\n", 1)
+            size, tail = tail.split("\n__WM_DENSITY__\n", 1)
+            density, tail = tail.split("\n__MEMORY__\n", 1)
+            memory, tail = tail.split("\n__CPU__\n", 1)
+            cpu, input_text = tail.split("\n__INPUT__\n", 1)
+            input_text, bluetooth_text = input_text.split("\n__BLUETOOTH__\n", 1)
+            raw_types, raw_props = raw_props.split("\n__PROP_VALUES__\n", 1)
+            observed = {}
+            present = set()
+            for snapshot, type_snapshot in ((raw_types, True), (raw_props, False)):
+                seen = set()
+                for line in snapshot.splitlines():
+                    entry = re.fullmatch(r"\[([A-Za-z0-9_.-]+)\]: \[(.*)\]", line)
+                    if entry is None or entry[1] not in properties or entry[1] in seen:
+                        raise ValueError("invalid_property_snapshot")
+                    seen.add(entry[1])
+                    if type_snapshot:
+                        present.add(entry[1])
+                    else:
+                        observed[entry[1]] = entry[2]
+            mismatches = [name for name, expected in properties.items()
+                          if name not in present or name not in observed or observed[name] != expected]
+            display = selected["display"]
+            if re.search(r"Physical size:\s*" + str(display["width"]) + "x" + str(display["height"]) + r"\b", size) is None:
+                mismatches.append("display.physicalSize")
+            if re.search(r"Physical density:\s*" + str(display["densityDpi"]) + r"\b", density) is None:
+                mismatches.append("display.physicalDensity")
+            for label, raw, expected in (("display.overrideSize", size, f"{display['width']}x{display['height']}"),
+                                         ("display.overrideDensity", density, str(display["densityDpi"]))):
+                override = re.search(r"Override (?:size|density):\s*(\S+)", raw)
+                if override is not None and override.group(1) != expected:
+                    mismatches.append(label)
+            match = re.search(r"MemTotal:\s*(\d+)\s+kB", memory)
+            if match is None or int(match.group(1)) != selected["memory"]["totalKiB"]:
+                mismatches.append("memory.totalKiB")
+            if int(cpu.strip()) != len(selected["cpu"]["cores"]):
+                mismatches.append("cpu.reportedCount")
+            native_input = json.loads(input_text)
+            if native_input.get("ok") is not True or any(
+                native_input.get(axis + suffix) != selected["input"][axis][key]
+                for axis in ("x", "y") for suffix, key in (("Min", "minimum"), ("Max", "maximum"))
+            ):
+                mismatches.append("input.rawAxes")
+            bluetooth = dict(line.split("\t", 1) for line in bluetooth_text.splitlines() if "\t" in line)
+            source = bluetooth.get("sidecar-state")
+            target = bluetooth.get("sidecar") if source == "valid" else bluetooth.get("persist") if source == "absent" else None
+            if not isinstance(target, str) or re.fullmatch(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}", target) is None:
+                mismatches.append("bluetooth.target")
+            if bluetooth.get("ready") != "1":
+                mismatches.append("bluetooth.ready")
+            if target is None or bluetooth.get("persist") != target or bluetooth.get("controller") != target:
+                mismatches.append("bluetooth.controllerAddress")
+        except (ValueError, TypeError, KeyError):
+            if time.monotonic() >= deadline:
+                return {"ok": False, "error": "cold_profile_observation_timeout"}
+            return {"ok": False, "error": "cold_profile_observation_invalid"}
+        if time.monotonic() >= deadline:
+            return {"ok": False, "error": "cold_profile_observation_timeout"}
+        return {"ok": not mismatches, "templateSha256": profile_digest(selected),
+                "checkedProperties": len(properties), "mismatches": mismatches,
+                **({"error": "cold_profile_mismatch"} if mismatches else {})}
 
     def storage_status(self) -> dict[str, Any]:
         store = StorageStateStore(self.context, self.lease)
@@ -6727,6 +7625,13 @@ cat >/dev/null
             "nextActions": next_actions,
         }
 
+    def _graphics_deferred(self) -> bool:
+        """An existing GEN owns its fixed targets until its journal completes."""
+        try:
+            return RegenerationJournal(self.context).load() is not None
+        except IdentityError:
+            return True
+
     def _observe_artifact_records(
         self,
     ) -> tuple[list[str], list[dict[str, Any]], Optional[ArtifactSnapshot]]:
@@ -6734,6 +7639,7 @@ cat >/dev/null
         builder.project_root = self.context.project_root.resolve()
         builder.catalog = TARGETS
         builder._requested_environment = dict(os.environ)
+        builder._requested_environment.update(renderer_environment(self.cfg))
         builder._deadline = time.monotonic() + 60.0
         builder._cancelled = None
         builder._internal_cancel = threading.Event()
@@ -6749,7 +7655,12 @@ cat >/dev/null
             / "cache"
             / "artifacts"
         )
-        for name in _CONVERGENCE_ARTIFACT_TARGETS:
+        for name in (
+            (*_CONVERGENCE_ARTIFACT_TARGETS, *PROFILE_RUNTIME_TARGETS)
+            if getattr(self.cfg, "cold_profile", None) is not None else _CONVERGENCE_ARTIFACT_TARGETS
+        ):
+            if name in {"glesRenderer", "rendererControl"} and self._graphics_deferred():
+                continue
             target = TARGETS[name]
             record_path = cache / "v1" / f"{name}.json"
             try:
@@ -6877,9 +7788,10 @@ cat >/dev/null
 
         builder = object.__new__(RuntimeImageBuilder)
         builder.project_root = self.context.project_root.resolve()
+        builder._cold_profile = normalize_cold_profile(getattr(self.cfg, "cold_profile", None))
         builder.docker_argv = tuple(self.docker_base_cmd())
         builder.docker_env = self.docker_env()
-        builder.artifact_builder = ArtifactBuilder(self.context.project_root)
+        builder.artifact_builder = ArtifactBuilder(self.context.project_root, environment=renderer_environment(self.cfg))
         builder._runner = self._run_runtime_image_command
         builder._engine_lock = self._runtime_image_engine_lock
         builder._cache_root = (
@@ -6998,6 +7910,7 @@ cat >/dev/null
         desired_image, _selected_image, _image_error = (
             self._observe_desired_runtime_image(artifact_snapshot)
         )
+        patch_id = self.rootfs_graphics_patch_identity()
         return {
             "artifactTargets": artifact_targets,
             "artifactRecords": artifact_records,
@@ -7011,12 +7924,14 @@ cat >/dev/null
                 if isinstance(desired_image, Mapping)
                 else None
             ),
+            **({"rootfsGraphicsPatchId": patch_id} if patch_id is not None else {}),
         }
 
 
     def observe_convergence(self, skip_build: bool = False) -> dict[str, Any]:
         """Return the single read-only snapshot consumed by the planner."""
         self.ensure_instance_lease()
+        patch_id = self.rootfs_graphics_patch_identity()
         artifact_targets, artifact_records, artifact_snapshot = (
             self._observe_artifact_records()
         )
@@ -7109,6 +8024,18 @@ cat >/dev/null
         volume_matches = (
             None if volume is None else bool(volume and self._volume_matches_lease(volume))
         )
+        graphics_image_compatible = False
+        patch = None
+        if patch_id is not None:
+            selection = None
+            if container is not None and not artifact_targets:
+                try:
+                    selection = self.rootfs_graphics_image_selection(selected_image, desired_record=desired_image)
+                    selected_image = selection["selected"]
+                    graphics_image_compatible = True
+                except (InstanceError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                    image_error = str(getattr(exc, "code", "graphics_patch_image_binding_unavailable"))
+            patch = self._rootfs_graphics_patch(selection=selection) if selection is not None or container is None else {"ok": False}
         identity = self.device_identity_status()
         identity_state = (
             "unknown"
@@ -7162,6 +8089,7 @@ cat >/dev/null
         deploy_components: dict[str, Any] = {
             name: {"state": "unknown"}
             for name in _CONVERGENCE_REMOTE_ARTIFACTS
+            if name != "rendererControl" or not self._graphics_deferred()
         }
         bootstrap: Optional[dict[str, Any]] = None
         proxy_engine: Optional[dict[str, Any]] = None
@@ -7212,6 +8140,8 @@ cat >/dev/null
             for name, (output_path, remote_path, mode) in (
                 _CONVERGENCE_REMOTE_ARTIFACTS.items()
             ):
+                if name == "rendererControl" and self._graphics_deferred():
+                    continue
                 desired_output = desired_by_target.get(name, {}).get(output_path)
                 observed = self._remote_file_identity(
                     remote_path,
@@ -7332,22 +8262,42 @@ cat >/dev/null
             and isinstance(proxy_engine.get("generation"), int)
             else None
         )
-        proxy_state = (
-            "matching"
-            if isinstance(proxy_engine, Mapping)
-            and proxy_engine.get("ok") is True
-            and (
-                proxy_engine.get("dataPlaneVerified") is True
-                or proxy_engine.get("phase") in {"off", "disabled"}
+        # The host engine proves structure/counters; the daemon's matching
+        # report and Android probe prove the enabled data plane. Use the same
+        # strict live acceptance contract as final startup, not the host's
+        # dataPlaneVerified flag (which is intentionally true only for off).
+        try:
+            from .live_observe import LiveAcceptance, _Budget, _Checks
+
+            proxy_checks = _Checks()
+            LiveAcceptance(self)._proxy_checks(
+                self,
+                {"proxyEngine": proxy_engine},
+                {"proxyGeneration": proxy_generation,
+                 "runtimeEpoch": bootstrap.get("runtimeEpoch") if isinstance(bootstrap, Mapping) else None},
+                {},
+                {"proxy": proxy_desired if isinstance(proxy_desired, Mapping) else {},
+                 "bootstrap": bootstrap if isinstance(bootstrap, Mapping) else {}},
+                _Budget(None),
+                proxy_checks,
             )
-            else "pending"
-            if isinstance(proxy_daemon, Mapping)
+            proxy_matching = proxy_checks.first_failure() is None
+        except Exception:
+            proxy_matching = False
+        proxy_state = (
+            "matching" if proxy_matching
+            else "pending" if isinstance(proxy_daemon, Mapping)
             else "unknown"
         )
+        graphics = self.renderer_status(artifact_records=artifact_records) if state == "running" else {"ok": False, "state": "unknown"}
+        if not self._graphics_deferred():
+            deploy_components["glesRenderer"] = {"state": "matching" if graphics.get("ok") is True else "drift", "status": graphics}
         pending = self._observe_pending_operations()
         control_plane_record = self._read_control_plane_record()
+        android_tun = self._android_tun_state() if state == "running" else {"ready": False}
         control_plane_ready = bool(
             state == "running"
+            and android_tun.get("ready") is True
             and container_id is not None
             and started_at is not None
             and isinstance(control_plane_record, Mapping)
@@ -7356,9 +8306,11 @@ cat >/dev/null
         )
         return {
             "schema": "dev.xenoid.convergence-observation/v1",
+            **({"rootfsGraphicsPatchId": patch_id} if patch_id is not None else {}),
             "instanceId": self.context.instance_id,
             "controlPlane": {
                 "ready": control_plane_ready,
+                "androidTun": android_tun,
                 "observedStartedAt": started_at,
                 "recordedStartedAt": (
                     control_plane_record.get("startedAt")
@@ -7385,6 +8337,10 @@ cat >/dev/null
                 "state": state,
                 "containerId": container_id,
                 "imageId": image_id,
+                **({"rootfsGraphicsPatchMatches": patch.get("ok") is True}
+                   if patch is not None else {}),
+                **({"rootfsGraphicsImageCompatible": graphics_image_compatible}
+                   if patch_id is not None else {}),
                 "startedAt": started_at,
                 "ownershipValid": ownership_valid,
                 "integrationIdentityValid": integration_valid,
@@ -7407,6 +8363,7 @@ cat >/dev/null
                 "storageSentinel": sentinel,
             },
             "components": {
+                "graphics": graphics,
                 "daemon": daemon_component,
                 "deploy": deploy_components,
                 "identity": {
@@ -7852,6 +8809,39 @@ cat >/dev/null
         return False, 0
 
 
+    def _cold_bluetooth_baseline_matches(self, address: str) -> bool:
+        """Prove an existing cold-seeded address without initializing Android.
+
+        A fresh SettingsProvider can expose the seeded address before its
+        optional validity cache is populated. Only the exact native sidecar
+        and both published controller properties can establish that baseline.
+        """
+        if (
+            getattr(self.cfg, "cold_profile", None) is None
+            or re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", address) is None
+            or address.upper() in {"00:00:00:00:00:00", "02:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"}
+        ):
+            return False
+        expected = shlex.quote(address.upper())
+        command = (
+            "set -eu; d=/data/local/tmp/xenoid-profile; p=$d/bluetooth_address; "
+            "test -d \"$d\" && test ! -L \"$d\"; "
+            "case \"$(stat -c '%u:%g:%a' \"$d\")\" in 0:0:700|0:0:755) ;; *) exit 1;; esac; "
+            "test -f \"$p\" && test ! -L \"$p\"; "
+            "test \"$(stat -c '%u:%g:%a:%h' \"$p\")\" = 0:0:600:1; "
+            "test \"$(stat -c '%s' \"$p\")\" = 18; "
+            "test \"$(cat \"$p\")\" = " + expected + "; "
+            "test \"$(getprop persist.vendor.bt.rootcanal_mac_address)\" = " + expected + "; "
+            "test \"$(getprop vendor.bt.rootcanal_mac_address)\" = " + expected + "; "
+            "test \"$(getprop vendor.bt.xenoid_address_ready)\" = 1; "
+            "printf '%s\\n' cold_bluetooth_baseline_verified"
+        )
+        result = self.docker_exec(["sh", "-c", command], timeout=10)
+        return (
+            result.get("ok") is True
+            and str(result.get("stdout", "")).strip() == "cold_bluetooth_baseline_verified"
+        )
+
     def regeneration_snapshot(self) -> dict[str, Any]:
         """Capture the immutable before-state for one runtime regeneration."""
         self.ensure_instance_lease()
@@ -7971,8 +8961,12 @@ cat >/dev/null
             fsid = "0" * 16
         bluetooth = shell_read("settings get secure bluetooth_address")
         bluetooth_valid = shell_read("settings get secure bluetooth_addr_valid")
+        cold_baseline = (
+            bluetooth_valid in {"", "null"}
+            and self._cold_bluetooth_baseline_matches(bluetooth)
+        )
         if (
-            bluetooth_valid != "1"
+            (bluetooth_valid != "1" and not cold_baseline)
             or re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", bluetooth) is None
         ):
             bluetooth = "02:00:00:00:00:00"
@@ -8432,12 +9426,88 @@ cat >/dev/null
     def forward_daemon_port(
         self,
         timeout: Optional[float] = None,
+        *,
+        expected_runtime: Optional[tuple[str, int, str]] = None,
+        expected_container_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        return self.adb([
-            "forward",
-            f"tcp:{self.lease.host_daemon_port}",
-            f"tcp:{self.lease.android_daemon_port}",
-        ], timeout=timeout)
+        """Reconcile only this owned incarnation's leased ADB forward."""
+        requested = 15.0 if timeout is None else timeout
+        if type(requested) not in (int, float) or not math.isfinite(requested):
+            return {"ok": False, "error": "daemon_transport_budget_invalid"}
+        parent = bounded_timeout(max(0.0, requested))
+        deadline = time.monotonic() + (max(0.0, requested) if parent is None else parent)
+        binding = expected_runtime
+        local = f"tcp:{self.lease.host_daemon_port}"
+        remote = f"tcp:{self.lease.android_daemon_port}"
+
+        def remaining() -> float:
+            return min(5.0, max(0.0, deadline - time.monotonic()))
+
+        def owner() -> bool:
+            nonlocal binding
+            if remaining() <= 0:
+                return False
+            owned, _ = self._owned_container_record(timeout=remaining())
+            state = owned.get("State", {}) if isinstance(owned, Mapping) else {}
+            current = (owned.get("Id"), state.get("Pid"), state.get("StartedAt")) if isinstance(owned, Mapping) else None
+            if (state.get("Running") is not True or current is None
+                    or not isinstance(current[0], str) or not re.fullmatch(r"[0-9a-f]{64}", current[0])
+                    or type(current[1]) is not int or current[1] <= 0 or not isinstance(current[2], str) or not current[2]):
+                return False
+            if expected_container_id is not None and current[0] != expected_container_id:
+                return False
+            if binding is None:
+                binding = current
+            return current == binding
+
+        def failure(code: str) -> dict[str, Any]:
+            return {"ok": False, "code": code, "error": code}
+
+        def command(args: list[str]) -> dict[str, Any]:
+            if remaining() <= 0:
+                return failure("daemon_transport_timeout")
+            if not owner():
+                return failure("daemon_transport_owner_changed")
+            if remaining() <= 0:
+                return failure("daemon_transport_timeout")
+            result = self.adb(args, timeout=remaining())
+            if remaining() <= 0:
+                return failure("daemon_transport_timeout")
+            if not owner():
+                return failure("daemon_transport_owner_changed")
+            return result
+
+        def mapping(result: Mapping[str, Any]) -> str:
+            if result.get("ok") is not True:
+                return "unavailable"
+            rows = [line.split() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+            if any(len(row) != 3 for row in rows):
+                return "invalid"
+            selected = [row for row in rows if row[1] == local]
+            if not selected:
+                return "absent"
+            return "matching" if selected == [[self.adb_target, local, remote]] else "conflict"
+
+        before = command(["forward", "--list"])
+        state = mapping(before)
+        if state == "matching":
+            return {"ok": True, "already": True, "reconciled": False}
+        if state in {"conflict", "invalid"}:
+            return failure("daemon_forward_conflict" if state == "conflict" else "daemon_forward_table_invalid")
+        if state == "unavailable":
+            return failure(str(before.get("code") or "daemon_forward_list_failed"))
+        created = command(["forward", "--no-rebind", local, remote])
+        if created.get("code") in {"daemon_transport_owner_changed", "daemon_transport_timeout"}:
+            return created
+        # A concurrent same-lease creator may win --no-rebind. Only exact
+        # readback can accept that race; a foreign mapping is never replaced.
+        after = command(["forward", "--list"])
+        state = mapping(after)
+        if state == "matching":
+            return {"ok": True, "already": created.get("ok") is not True, "reconciled": True}
+        if state in {"conflict", "invalid"}:
+            return failure("daemon_forward_conflict" if state == "conflict" else "daemon_forward_table_invalid")
+        return failure(str(after.get("code") or "daemon_forward_failed"))
 
     def _run_keybox_adb_stream(
         self,
@@ -8751,6 +9821,8 @@ cat >/dev/null
         *,
         deadline: Optional[float] = None,
     ) -> tuple[set[str], bool]:
+        if type(self.lease.rootd_port) is not int or not 1 <= self.lease.rootd_port <= 65535:
+            return set(), True
         expected_port = format(self.lease.rootd_port, "04X")
         loopback = {
             "0100007F",
@@ -8760,12 +9832,13 @@ cat >/dev/null
         conflict = False
         for path in ("/proc/net/tcp", "/proc/net/tcp6"):
             output = self._rootd_output(
-                ["cat", path],
+                ["awk", "-v", "port=:" + expected_port,
+                 'FNR == 1 || ($4 == "0A" && toupper(substr($2, length($2)-4)) == port)', path],
                 limit=64 * 1024,
                 deadline=deadline,
             )
             if output is None:
-                continue
+                return set(), True  # An unreadable listener table is not a free port.
             for line in output.splitlines()[1:]:
                 fields = line.split()
                 if len(fields) < 10 or fields[3] != "0A":
@@ -8872,11 +9945,14 @@ cat >/dev/null
         deadline: Optional[float] = None,
     ) -> tuple[Optional[dict[str, Any]], str]:
         exists = self._rootd_output(
-            ["test", "-e", _ROOTD_PROCESS_RECORD],
+            ["sh", "-c", f"if [ -e {_ROOTD_PROCESS_RECORD} ] || [ -L {_ROOTD_PROCESS_RECORD} ]; "
+             "then printf present; else printf absent; fi"],
             deadline=deadline,
         )
-        if exists is None:
+        if exists == "absent":
             return None, "absent"
+        if exists != "present":
+            return None, "invalid"
         directory = self._rootd_stat(
             _ROOTD_RUN_DIRECTORY,
             deadline=deadline,
@@ -8925,6 +10001,15 @@ cat >/dev/null
             deadline=deadline,
         )
         if current_stat is None:
+            presence = self._rootd_output(
+                ["sh", "-c", f"if [ -d /proc/{document['pid']} ]; then printf present; else printf absent; fi"],
+                deadline=deadline,
+            )
+            return None, "stale" if presence == "absent" else "invalid"
+        current_start = self._proc_start_time(current_stat)
+        if current_start is None:
+            return None, "invalid"
+        if current_start != document["startTime"]:
             return None, "stale"
         identity = self._rootd_process_identity(
             document["pid"],
@@ -8938,7 +10023,7 @@ cat >/dev/null
             identity is None
             or identity["startTime"] != document["startTime"]
         ):
-            return None, "stale"
+            return None, "invalid"
         return identity, "valid"
 
     def _rootd_authentication(
@@ -8955,6 +10040,12 @@ cat >/dev/null
         if timeout == 0.0:
             return "rootd_unavailable"
         status = client.root_status(timeout=timeout)
+        if isinstance(status, dict) and (
+            status.get("httpStatus") == 401
+            or status.get("error") in {"unauthorized", "rootd_unauthorized", "daemon_unauthorized"}
+            or status.get("errorCode") in {"rootd_unauthorized", "daemon_unauthorized"}
+        ):
+            return "rootd_unauthorized"
         if (
             isinstance(status, dict)
             and status.get("ok") is True
@@ -8965,13 +10056,108 @@ cat >/dev/null
             )
         ):
             return "ok"
-        if isinstance(status, dict) and (
-            status.get("httpStatus") == 401
-            or status.get("error") in {"unauthorized", "rootd_unauthorized"}
-            or status.get("errorCode") == "rootd_unauthorized"
+        return "rootd_unavailable"
+
+    def _rootd_owned_authentication(
+        self,
+        client: DaemonClient,
+        owned: Mapping[str, Any],
+        expected_container_id: str,
+        candidate_digest: str,
+        token: str,
+        *,
+        deadline: float,
+    ) -> str:
+        """Authenticate a current owned helper even while Android is restarting."""
+        try:
+            authentication = self._rootd_authentication(client, deadline=deadline)
+        except (OSError, subprocess.SubprocessError):
+            authentication = "rootd_unavailable"
+        if authentication != "rootd_unavailable":
+            return authentication
+        if (not isinstance(expected_container_id, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected_container_id) is None
+                or not isinstance(candidate_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
+                or not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None
+                or not isinstance(owned, Mapping)
+                or owned.get("digest") != candidate_digest
+                or owned.get("executable") != _ROOTD_REMOTE_PATH
+                or type(owned.get("pid")) is not int or owned["pid"] <= 1
+                or type(owned.get("startTime")) is not int or owned["startTime"] < 0):
+            return "rootd_resource_conflict"
+
+        def unchanged() -> bool:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            container, _ = self._owned_container_record(timeout=min(5.0, remaining))
+            if not isinstance(container, Mapping) or container.get("Id") != expected_container_id:
+                return False
+            current, state = self._rootd_owned_process(deadline=deadline)
+            if state != "valid" or current != owned or time.monotonic() >= deadline:
+                return False
+            container, _ = self._owned_container_record(timeout=min(5.0, deadline - time.monotonic()))
+            return (isinstance(container, Mapping) and container.get("Id") == expected_container_id
+                    and time.monotonic() < deadline)
+
+        if not unchanged():
+            return "rootd_unavailable" if time.monotonic() >= deadline else "rootd_resource_conflict"
+        try:
+            response = self._rootd_exec("id -u", token, deadline=deadline, timeout_ms=5000)
+        except (OSError, subprocess.SubprocessError):
+            return "rootd_unavailable"
+        if isinstance(response, Mapping) and (
+            response.get("httpStatus") == 401
+            or response.get("error") in {"unauthorized", "rootd_unauthorized", "daemon_unauthorized"}
+            or response.get("errorCode") in {"rootd_unauthorized", "daemon_unauthorized"}
         ):
             return "rootd_unauthorized"
-        return "rootd_unavailable"
+        if (not isinstance(response, Mapping) or response.get("ok") is not True
+                or type(response.get("exitCode")) is not int or response["exitCode"] != 0
+                or not isinstance(response.get("stdout"), str) or response["stdout"].strip() != "0"):
+            return "rootd_unavailable"
+        if not unchanged():
+            return "rootd_unavailable" if time.monotonic() >= deadline else "rootd_resource_conflict"
+        return "ok"
+
+    def _rootd_deployed_candidate(
+        self,
+        expected_container_id: str,
+        candidate_digest: str,
+        candidate_size: int,
+        *,
+        deadline: float,
+    ) -> tuple[Optional[tuple], bool]:
+        """Prove an identical published file without depending on ADB transport.
+
+        The boolean separately proves container ownership. An untrusted or
+        missing file may use normal deployment; an unknown container may not.
+        """
+        def owned_container() -> bool:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            container, _ = self._owned_container_record(timeout=min(5.0, remaining))
+            return (isinstance(container, Mapping) and container.get("Id") == expected_container_id
+                    and time.monotonic() < deadline)
+
+        if (not isinstance(expected_container_id, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected_container_id) is None
+                or not isinstance(candidate_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
+                or type(candidate_size) is not int or candidate_size <= 0
+                or not owned_container()):
+            return None, False
+        metadata = self._rootd_stat(_ROOTD_REMOTE_PATH, deadline=deadline)
+        proven = None
+        if (metadata is not None and metadata[2] == 0 and stat.S_ISREG(metadata[3])
+                and stat.S_IMODE(metadata[3]) == 0o755 and metadata[4] == 1
+                and metadata[5] == candidate_size
+                and self._rootd_remote_digest(_ROOTD_REMOTE_PATH, deadline=deadline) == candidate_digest
+                and self._rootd_stat(_ROOTD_REMOTE_PATH, deadline=deadline) == metadata):
+            proven = metadata
+        return (proven, True) if owned_container() else (None, False)
 
     def _terminate_rootd_process(
         self,
@@ -9149,6 +10335,102 @@ cat >/dev/null
             deadline=deadline,
         ), True
 
+    def _recover_current_rootd_orphan(
+        self,
+        expected_container_id: str,
+        candidate_digest: str,
+        token: str,
+        *,
+        deadline: float,
+    ) -> tuple[bool, bool]:
+        """Replace only a fully proven, authenticated current rootd orphan.
+
+        A replaced executable can leave its old listener alive after the stale
+        process record was removed. Never manufacture an ownership record or
+        apply legacy GET authentication to this current POST protocol.
+        """
+        pids = self._rootd_output(["pidof", "xenoid-rootd"], limit=256, deadline=deadline)
+        if pids is None:
+            return False, False
+        values = pids.split()
+        if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 1:
+            return False, True
+        pid = int(values[0])
+        if re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None:
+            return False, True
+
+        def inspect() -> Optional[dict[str, Any]]:
+            container, _ = self._owned_container_record(timeout=max(0.0, min(5.0, deadline - time.monotonic())))
+            if not isinstance(container, Mapping) or container.get("Id") != expected_container_id:
+                return None
+            absent = self._rootd_output(
+                ["sh", "-c", f"test ! -e {_ROOTD_PROCESS_RECORD} && test ! -L {_ROOTD_PROCESS_RECORD}"],
+                deadline=deadline,
+            )
+            directory = self._rootd_stat(_ROOTD_RUN_DIRECTORY, deadline=deadline)
+            deployed = self._rootd_stat(_ROOTD_REMOTE_PATH, deadline=deadline)
+            if (absent is None or directory is None or directory[2] != 0
+                    or not stat.S_ISDIR(directory[3]) or stat.S_IMODE(directory[3]) != 0o700
+                    or deployed is None or deployed[2] != 0 or not stat.S_ISREG(deployed[3])
+                    or stat.S_IMODE(deployed[3]) != 0o755 or deployed[4] != 1):
+                return None
+            process = self._rootd_output(["cat", f"/proc/{pid}/stat"], deadline=deadline)
+            status = self._rootd_output(["cat", f"/proc/{pid}/status"], limit=64 * 1024, deadline=deadline)
+            executable = self._rootd_output(["readlink", f"/proc/{pid}/exe"], deadline=deadline)
+            command = self._rootd_output(["cat", f"/proc/{pid}/cmdline"], deadline=deadline)
+            if process is None or status is None or command is None:
+                return None
+            start = self._proc_start_time(process)
+            uid = next((line.partition(":")[2].split() for line in status.splitlines() if line.startswith("Uid:")), [])
+            arguments = command.removesuffix("\0").split("\0")
+            if (start is None or uid != ["0"] * 4
+                    or executable not in {_ROOTD_REMOTE_PATH, _ROOTD_REMOTE_PATH + " (deleted)"}
+                    or arguments != [_ROOTD_REMOTE_PATH, str(self.lease.rootd_port), _ROOTD_RUN_DIRECTORY]):
+                return None
+            running = self._rootd_stat(f"/proc/{pid}/exe", follow=True, deadline=deadline)
+            if (running is None or running[2] != 0 or not stat.S_ISREG(running[3])
+                    or stat.S_IMODE(running[3]) != 0o755 or running[0] != deployed[0]
+                    or running[5] != deployed[5]):
+                return None
+            if executable.endswith(" (deleted)"):
+                if running[4] != 0 or running[:2] == deployed[:2]:
+                    return None
+            elif running[4] != 1 or running[:2] != deployed[:2]:
+                return None
+            if (self._rootd_remote_digest(f"/proc/{pid}/exe", deadline=deadline) != candidate_digest
+                    or self._rootd_remote_digest(_ROOTD_REMOTE_PATH, deadline=deadline) != candidate_digest):
+                return None
+            inodes, conflict = self._rootd_port_inodes(deadline=deadline)
+            descriptors = self._rootd_output(["ls", "-l", f"/proc/{pid}/fd"], limit=64 * 1024, deadline=deadline)
+            if conflict or len(inodes) != 1 or descriptors is None:
+                return None
+            inode = next(iter(inodes))
+            if f"socket:[{inode}]" not in descriptors:
+                return None
+            # Require a sole process owning this listener, not just a matching
+            # descriptor in one candidate process. No command lines are read.
+            owners = self._rootd_output([
+                "sh", "-c", "set -o pipefail; ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v needle="
+                + shlex.quote(f"socket:[{inode}]")
+                + " '/^\\/proc\\/[0-9]+\\/fd:$/ {split($0,a,\"/\"); pid=a[3]} $NF==needle {print pid}'",
+            ], limit=256, deadline=deadline)
+            if owners is None or set(owners.split()) != {str(pid)}:
+                return None
+            return {"pid": pid, "startTime": start, "digest": candidate_digest, "executable": executable,
+                    "containerId": expected_container_id, "directory": directory,
+                    "runningStat": running, "deployedStat": deployed, "socketInode": inode}
+
+        identity = inspect()
+        if identity is None:
+            return False, True
+        authenticated = self._rootd_exec("id -u", token, deadline=deadline, timeout_ms=5000)
+        if (not isinstance(authenticated, Mapping) or authenticated.get("ok") is not True
+                or authenticated.get("exitCode") != 0 or str(authenticated.get("stdout", "")).strip() != "0"):
+            return False, True
+        if inspect() != identity:
+            return False, True
+        return self._terminate_rootd_process(identity, deadline=deadline), True
+
     def _launch_rootd_with_token(
         self,
         container_id: str,
@@ -9277,6 +10559,7 @@ cat >/dev/null
             or re.fullmatch(r"[0-9a-f]{64}", container_id) is None
         ):
             return failure("rootd_resource_conflict")
+        expected_container_id = container_id
         if not self._remove_legacy_android_rootd_token(
             container_id,
             deadline=deadline,
@@ -9330,8 +10613,8 @@ cat >/dev/null
             return failure("rootd_unavailable")
         legacy_adopted = False
         if owned is not None:
-            authentication = self._rootd_authentication(
-                daemon_client,
+            authentication = self._rootd_owned_authentication(
+                daemon_client, owned, expected_container_id, candidate_digest, token,
                 deadline=deadline,
             )
             if authentication == "ok" and owned["digest"] == candidate_digest:
@@ -9344,6 +10627,10 @@ cat >/dev/null
                 }
             if authentication == "rootd_unauthorized":
                 return failure("rootd_unauthorized")
+            if owned["digest"] == candidate_digest:
+                # An unavailable Android API is not proof that this current
+                # owned helper is unhealthy. Keep it for an authenticated retry.
+                return failure(authentication)
             if not self._terminate_rootd_process(owned, deadline=deadline):
                 return failure(
                     "rootd_unavailable"
@@ -9373,10 +10660,18 @@ cat >/dev/null
         if inodes or listener_conflict:
             if record_state != "absent" or listener_conflict:
                 return failure("rootd_resource_conflict")
-            adopted, legacy_seen = self._adopt_legacy_rootd(
-                token,
-                deadline=deadline,
+            recovered, current_seen = self._recover_current_rootd_orphan(
+                container_id, candidate_digest, token, deadline=deadline,
             )
+            if current_seen:
+                if not recovered:
+                    return failure("rootd_resource_conflict")
+                adopted, legacy_seen = True, False
+            else:
+                adopted, legacy_seen = self._adopt_legacy_rootd(
+                    token,
+                    deadline=deadline,
+                )
             if not adopted:
                 return failure(
                     "rootd_unavailable"
@@ -9385,42 +10680,51 @@ cat >/dev/null
                 )
             legacy_adopted = legacy_seen
 
-        push_timeout = remaining(15.0)
-        if push_timeout <= 0:
-            return failure("rootd_unavailable")
-        push = self.adb(
-            ["push", str(candidate), _ROOTD_REMOTE_PATH],
-            timeout=push_timeout,
+        inodes, listener_conflict = self._rootd_port_inodes(deadline=deadline)
+        if inodes or listener_conflict:
+            return failure("rootd_unavailable" if remaining() <= 0 else "rootd_resource_conflict")
+        deployed, container_owned = self._rootd_deployed_candidate(
+            expected_container_id, candidate_digest, candidate_state.st_size, deadline=deadline,
         )
-        if push.get("ok") is not True:
-            return failure(
-                "rootd_unavailable"
-                if remaining() <= 0
-                else "rootd_deploy_failed"
-            )
-        for command in (
-            ["chown", "0:0", _ROOTD_REMOTE_PATH],
-            ["chmod", "0755", _ROOTD_REMOTE_PATH],
-        ):
-            command_timeout = remaining()
-            if command_timeout <= 0:
+        if not container_owned:
+            return failure("rootd_unavailable" if remaining() <= 0 else "rootd_resource_conflict")
+        if deployed is None:
+            push_timeout = remaining(15.0)
+            if push_timeout <= 0:
                 return failure("rootd_unavailable")
-            prepared = self.docker_exec(command, timeout=command_timeout)
-            if prepared.get("ok") is not True:
+            push = self.adb(
+                ["push", str(candidate), _ROOTD_REMOTE_PATH],
+                timeout=push_timeout,
+            )
+            if push.get("ok") is not True:
                 return failure(
                     "rootd_unavailable"
                     if remaining() <= 0
                     else "rootd_deploy_failed"
                 )
-        if self._rootd_remote_digest(
-            _ROOTD_REMOTE_PATH,
-            deadline=deadline,
-        ) != candidate_digest:
-            return failure(
-                "rootd_unavailable"
-                if remaining() <= 0
-                else "rootd_deploy_failed"
-            )
+            for command in (
+                ["chown", "0:0", _ROOTD_REMOTE_PATH],
+                ["chmod", "0755", _ROOTD_REMOTE_PATH],
+            ):
+                command_timeout = remaining()
+                if command_timeout <= 0:
+                    return failure("rootd_unavailable")
+                prepared = self.docker_exec(command, timeout=command_timeout)
+                if prepared.get("ok") is not True:
+                    return failure(
+                        "rootd_unavailable"
+                        if remaining() <= 0
+                        else "rootd_deploy_failed"
+                    )
+            if self._rootd_remote_digest(
+                _ROOTD_REMOTE_PATH,
+                deadline=deadline,
+            ) != candidate_digest:
+                return failure(
+                    "rootd_unavailable"
+                    if remaining() <= 0
+                    else "rootd_deploy_failed"
+                )
         cleanup_timeout = remaining()
         if cleanup_timeout <= 0:
             return failure("rootd_unavailable")
@@ -9436,9 +10740,15 @@ cat >/dev/null
         container_id = container.get("Id") if isinstance(container, dict) else None
         if (
             not isinstance(container_id, str)
-            or re.fullmatch(r"[0-9a-f]{64}", container_id) is None
+            or container_id != expected_container_id
         ):
             return failure("rootd_resource_conflict")
+        if deployed is not None:
+            current, container_owned = self._rootd_deployed_candidate(
+                expected_container_id, candidate_digest, candidate_state.st_size, deadline=deadline,
+            )
+            if not container_owned or current != deployed:
+                return failure("rootd_unavailable" if remaining() <= 0 else "rootd_resource_conflict")
         launch_timeout = remaining(10.0)
         if launch_timeout <= 0 or not self._launch_rootd_with_token(
             container_id,
@@ -9455,8 +10765,8 @@ cat >/dev/null
                 and state == "valid"
                 and process["digest"] == candidate_digest
             ):
-                last_authentication = self._rootd_authentication(
-                    daemon_client,
+                last_authentication = self._rootd_owned_authentication(
+                    daemon_client, process, expected_container_id, candidate_digest, token,
                     deadline=deadline,
                 )
                 if last_authentication == "ok":
@@ -9468,7 +10778,7 @@ cat >/dev/null
                         "legacyAdopted": legacy_adopted,
                         "port": self.lease.rootd_port,
                     }
-                if last_authentication == "rootd_unauthorized":
+                if last_authentication in {"rootd_unauthorized", "rootd_resource_conflict"}:
                     break
             sleep_for = remaining(0.2)
             if sleep_for > 0:
@@ -9488,18 +10798,58 @@ cat >/dev/null
         timeout: float = _DAEMON_TRANSPORT_TIMEOUT_SECONDS,
         *,
         allow_activity_launch: bool = True,
+        expected_container_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Bind and prove the listener without consulting aggregate health."""
+        if type(timeout) not in (int, float) or not math.isfinite(timeout):
+            return {"ok": False, "code": "daemon_transport_budget_invalid",
+                    "error": "daemon_transport_budget_invalid", "transportReady": False}
         started = time.monotonic()
-        deadline = started + max(0.0, min(timeout, _DAEMON_TRANSPORT_TIMEOUT_SECONDS))
+        requested_timeout = max(0.0, min(timeout, _DAEMON_START_TRANSPORT_TIMEOUT_SECONDS))
+        parent_timeout = bounded_timeout(requested_timeout)
+        deadline = started + (requested_timeout if parent_timeout is None else parent_timeout)
         midpoint = started + (deadline - started) / 2.0
         client = self.daemon_client(timeout=2.0)
         attempts = 0
         launches = 0
         recovered = False
+        last_forward: dict[str, Any] = {}
+        last_transport: dict[str, Any] = {}
+        next_reconcile = started
+        if deadline <= time.monotonic():
+            return {"ok": False, "code": "daemon_transport_timeout",
+                    "error": "daemon_transport_timeout", "transportReady": False}
+        owned, _ = self._owned_container_record(timeout=min(5.0, deadline - time.monotonic()))
+        state = owned.get("State", {}) if isinstance(owned, Mapping) else {}
+        expected_runtime = (owned.get("Id"), state.get("Pid"), state.get("StartedAt")) if isinstance(owned, Mapping) else None
+        if (state.get("Running") is not True or expected_runtime is None
+                or not isinstance(expected_runtime[0], str) or not re.fullmatch(r"[0-9a-f]{64}", expected_runtime[0])
+                or expected_container_id is not None and expected_runtime[0] != expected_container_id
+                or type(expected_runtime[1]) is not int or expected_runtime[1] <= 0
+                or not isinstance(expected_runtime[2], str) or not expected_runtime[2]):
+            return {"ok": False, "code": "daemon_transport_owner_changed",
+                    "error": "daemon_transport_owner_changed", "transportReady": False}
 
         def remaining(cap: float) -> float:
             return min(cap, max(0.0, deadline - time.monotonic()))
+
+        def same_runtime() -> bool:
+            if remaining(5.0) <= 0:
+                return False
+            current, _ = self._owned_container_record(timeout=remaining(5.0))
+            current_state = current.get("State", {}) if isinstance(current, Mapping) else {}
+            return (current_state.get("Running") is True and isinstance(current, Mapping)
+                    and (current.get("Id"), current_state.get("Pid"), current_state.get("StartedAt")) == expected_runtime)
+
+        def forward() -> dict[str, Any]:
+            return self.forward_daemon_port(timeout=remaining(5.0), expected_runtime=expected_runtime)
+
+        def fatal_forward(result: Mapping[str, Any]) -> bool:
+            return result.get("code") in {"daemon_forward_conflict", "daemon_forward_table_invalid", "daemon_transport_owner_changed"}
+
+        def forward_failure(result: Mapping[str, Any]) -> dict[str, Any]:
+            code = str(result.get("code") or result.get("error") or "daemon_forward_failed")
+            return {"ok": False, "code": code, "error": code, "transportReady": False}
 
         initial_remaining = remaining(_DAEMON_TRANSPORT_TIMEOUT_SECONDS)
         if initial_remaining <= 0:
@@ -9509,7 +10859,9 @@ cat >/dev/null
                 "error": "daemon_transport_timeout",
                 "transportReady": False,
             }
-        self.forward_daemon_port(timeout=initial_remaining)
+        last_forward = forward()
+        if fatal_forward(last_forward):
+            return forward_failure(last_forward)
         while True:
             transport_remaining = remaining(2.0)
             if transport_remaining <= 0:
@@ -9520,19 +10872,57 @@ cat >/dev/null
                     "transportReady": False,
                     "attempts": attempts,
                     "activityLaunches": launches,
+                    "lastForwardCode": last_forward.get("code") or last_forward.get("error"),
+                    "lastTransportCode": last_transport.get("code") or last_transport.get("error"),
                 }
             attempts += 1
-            transport = client.transport(timeout=transport_remaining)
+            transport = (client.transport(timeout=transport_remaining)
+                         if last_forward.get("ok") is True else
+                         {"ok": False, "code": "daemon_forward_unproven"})
+            last_transport = transport
             if transport.get("ok") is True:
-                return {
-                    "ok": True,
-                    "transportReady": True,
-                    "attempts": attempts,
-                    "activityLaunches": launches,
-                    "midpointRecovery": recovered,
-                }
+                if not same_runtime():
+                    return forward_failure({"code": "daemon_transport_timeout" if remaining(5.0) <= 0 else "daemon_transport_owner_changed"})
+                last_forward = forward()
+                if fatal_forward(last_forward):
+                    return forward_failure(last_forward)
+                if last_forward.get("ok") is True:
+                    # A repaired mapping cannot authenticate the HTTP reply
+                    # obtained before that repair. Re-prove it on the next poll.
+                    if last_forward.get("reconciled") is True:
+                        continue
+                    return {
+                        "ok": True,
+                        "transportReady": True,
+                        "attempts": attempts,
+                        "activityLaunches": launches,
+                        "midpointRecovery": recovered,
+                    }
             now = time.monotonic()
-            if launches == 0 and allow_activity_launch:
+            if now >= next_reconcile:
+                if not same_runtime():
+                    return forward_failure({"code": "daemon_transport_timeout" if remaining(5.0) <= 0 else "daemon_transport_owner_changed"})
+                # Reconnect only this lease's existing ADB endpoint. Never
+                # call start/adb_wait/bootstrap recursively, or touch readers.
+                if remaining(2.0) <= 0:
+                    continue
+                adb_state = self.adb(["get-state"], timeout=remaining(2.0))
+                if adb_state.get("ok") is not True or str(adb_state.get("stdout") or "").strip() != "device":
+                    if remaining(5.0) <= 0:
+                        continue
+                    if not same_runtime():
+                        return forward_failure({"code": "daemon_transport_timeout" if remaining(5.0) <= 0 else "daemon_transport_owner_changed"})
+                    if remaining(5.0) > 0:
+                        self.adb(["connect"], timeout=remaining(5.0))
+                if remaining(5.0) <= 0:
+                    continue
+                if not same_runtime():
+                    return forward_failure({"code": "daemon_transport_timeout" if remaining(5.0) <= 0 else "daemon_transport_owner_changed"})
+                last_forward = forward()
+                if fatal_forward(last_forward):
+                    return forward_failure(last_forward)
+                next_reconcile = time.monotonic() + 1.0
+            if launches == 0 and allow_activity_launch and last_forward.get("ok") is True:
                 launch_remaining = remaining(_DAEMON_TRANSPORT_TIMEOUT_SECONDS)
                 if launch_remaining <= 0:
                     continue
@@ -9547,8 +10937,10 @@ cat >/dev/null
                     }
                 forward_remaining = remaining(_DAEMON_TRANSPORT_TIMEOUT_SECONDS)
                 if forward_remaining > 0:
-                    self.forward_daemon_port(timeout=forward_remaining)
-            elif not recovered and allow_activity_launch and now >= midpoint:
+                    last_forward = forward()
+                    if fatal_forward(last_forward):
+                        return forward_failure(last_forward)
+            elif not recovered and allow_activity_launch and now >= midpoint and last_forward.get("ok") is True:
                 force_stop_remaining = remaining(10.0)
                 if force_stop_remaining <= 0:
                     continue
@@ -9571,7 +10963,9 @@ cat >/dev/null
                     }
                 forward_remaining = remaining(_DAEMON_TRANSPORT_TIMEOUT_SECONDS)
                 if forward_remaining > 0:
-                    self.forward_daemon_port(timeout=forward_remaining)
+                    last_forward = forward()
+                    if fatal_forward(last_forward):
+                        return forward_failure(last_forward)
             sleep_remaining = remaining(0.25)
             if sleep_remaining > 0:
                 time.sleep(sleep_remaining)
@@ -9730,6 +11124,38 @@ cat >/dev/null
             result["error"] = code
         return result
 
+    def _android_tun_state(self, *, ensure: bool = False, timeout: float = 20.0) -> dict[str, Any]:
+        """Inspect or reconcile the image-declared TUN node on the engine host."""
+        if timeout <= 0:
+            return {"ok": False, "ready": False, "error": "android_tun_deadline"}
+        container, error = self._owned_container_record(timeout=min(timeout, 5.0))
+        if not isinstance(container, Mapping):
+            return {"ok": False, "ready": False, "error": error or "android_tun_container_unavailable"}
+        expected = {
+            "schema": "dev.xenoid.android-tun/v1",
+            "containerId": container.get("Id"),
+            "imageId": container.get("Image"),
+            "instanceId": self.context.instance_id,
+            "resourceTag": self.lease.resource_tag,
+        }
+        try:
+            source = (self.context.project_root / "scripts" / "ensure-android-tun.py").read_text()
+            command = shlex.join(["python3", "-c", source,
+                                  "ensure" if ensure else "inspect",
+                                  json.dumps(expected, separators=(",", ":"))])
+            proc = self._engine_host_shell(command, timeout=max(1, math.ceil(timeout)))
+            result = json.loads(proc.stdout)
+            if (not isinstance(result, dict)
+                    or result.get("schema") != expected["schema"]
+                    or (result.get("ok") is True and (
+                        proc.returncode != 0
+                        or result.get("containerId") != expected["containerId"]
+                        or result.get("ready") is not True))):
+                raise ValueError("invalid TUN result")
+            return result
+        except Exception:
+            return {"ok": False, "ready": False, "error": "android_tun_observation_failed"}
+
     def reconcile_bootstrap(
         self,
         timeout: float = _BOOTSTRAP_SEQUENCE_TIMEOUT_SECONDS,
@@ -9787,6 +11213,14 @@ cat >/dev/null
                 "code": rootd.get("code", "rootd_unavailable"),
                 "error": rootd.get("code", "rootd_unavailable"),
                 "rootdReprovisioned": reprovisioned,
+            }
+        tun = self._android_tun_state(ensure=True, timeout=max(0.0, min(20.0, outer_deadline - time.monotonic())))
+        if tun.get("ok") is not True:
+            return {
+                "ok": False, "transportReady": True, "controlReady": False,
+                "code": tun.get("error", "android_tun_unavailable"),
+                "error": tun.get("error", "android_tun_unavailable"),
+                "androidTun": tun,
             }
         runtime_epoch = self._daemon_runtime_epoch(deadline=outer_deadline)
         remaining = outer_deadline - time.monotonic()
@@ -10040,16 +11474,14 @@ cat >/dev/null
         userspace_restart_observed: bool = False,
         restart_receipt: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Restart Android userspace (rild, zygote, then keystore2) in place.
-        Host-driven through rootd because the zygote restart kills the daemon
-        itself. Readiness is observed as a genuine ``sys.boot_completed``
-        clear -> set transition. For identity regeneration, the SSAID store is
-        deleted in the same rootd request immediately before the zygote
-        restart. A resumed caller that already observed a new userspace epoch
-        can skip that restart while still completing the delayed keystore2 and
-        control-plane reconciliation. Only after the replacement
-        system_server is ready do we restart keystore2, so it binds the new
-        PackageManager instead of retaining a dead handle to the old one.
+        """Restart userspace with netd and keystore ready before system_server.
+        The existing request receipt and SSAID deletion remain in the same
+        rootd request. Zygote is held stopped while netd is stopped/started,
+        its control routes are restored, then keystore2 is restarted and
+        its main/maintenance services and real getState(0) call are verified.
+        Only then are rild and zygote started. Resuming an observed restart
+        performs readiness checks; it never restarts keystore underneath the
+        replacement framework. Timeout and caller-owned receipts are unchanged.
         """
         requested_timeout = max(0.0, min(timeout, _SOFT_REBOOT_TIMEOUT_SECONDS))
         parent_timeout = bounded_timeout(requested_timeout)
@@ -10075,8 +11507,8 @@ cat >/dev/null
         if token is None:
             return failure("daemon_token_unavailable")
 
-        def exec_checked(command: str) -> Optional[dict[str, Any]]:
-            result = self._rootd_exec(command, token, deadline=deadline)
+        def exec_checked(command: str, *, timeout_ms: int = 30000) -> Optional[dict[str, Any]]:
+            result = self._rootd_exec(command, token, deadline=deadline, timeout_ms=timeout_ms)
             if (
                 result is None
                 or result.get("ok") is not True
@@ -10085,6 +11517,66 @@ cat >/dev/null
                 return None
             return result
 
+
+
+        def maintenance_state(output: str) -> Optional[int]:
+            # Success is exactly the Binder no-exception header plus the AIDL enum.
+            # The native tool prints either one line or offset-prefixed dump rows.
+            if not isinstance(output, str) or len(output) > 4096:
+                return None
+            matched = re.fullmatch(r"\s*Result:\s*Parcel\((.*?)\)\s*", output, re.S)
+            if matched is None:
+                return None
+            words = []
+            for row in matched.group(1).splitlines():
+                row = row.strip()
+                if not row:
+                    continue
+                offset = re.match(r"0x([0-9a-fA-F]+):\s*", row)
+                if offset is not None:
+                    if int(offset[1], 16) != 4 * len(words):
+                        return None
+                    row = row[offset.end():]
+                row = row.split("'", 1)[0].strip()
+                fields = row.split()
+                if not fields or any(re.fullmatch(r"[0-9a-fA-F]{8}", field) is None for field in fields):
+                    return None
+                words.extend(int(field, 16) for field in fields)
+            if len(words) != 2 or words[0] != 0 or words[1] not in (0, 1, 2):
+                return None
+            return words[1]
+
+        def keystore_ready(previous_pid: Optional[str] = None) -> bool:
+            if self._rootd_output(["getprop", "init.svc.keystore2"], limit=32, deadline=deadline) != "running":
+                return False
+            pid = self._rootd_output(["pidof", "keystore2"], limit=64, deadline=deadline)
+            if not pid or not pid.isdecimal() or int(pid) <= 1 or pid == previous_pid:
+                return False
+            for service in ("android.system.keystore2.IKeystoreService/default", "android.security.maintenance"):
+                response = exec_checked("service check " + service)
+                if response is None or str(response.get("stdout", "")).strip() != "Service " + service + ": found":
+                    return False
+            state = exec_checked("service call android.security.maintenance 5 i32 0")
+            if state is None or maintenance_state(state.get("stdout")) is None:
+                return False
+            return self._rootd_output(["pidof", "keystore2"], limit=64, deadline=deadline) == pid
+
+        def wait_keystore(previous_pid: Optional[str] = None) -> bool:
+            while time.monotonic() < deadline:
+                if keystore_ready(previous_pid):
+                    return True
+                time.sleep(min(0.25, remaining()))
+            return False
+
+        def netd_ready(previous_pid: Optional[str] = None) -> bool:
+            if self._rootd_output(["getprop", "init.svc.netd"], limit=32, deadline=deadline) != "running":
+                return False
+            pid = self._rootd_output(["pidof", "netd"], limit=64, deadline=deadline)
+            if not pid or not pid.isdecimal() or int(pid) <= 1 or pid == previous_pid:
+                return False
+            response = exec_checked("service check netd")
+            return (response is not None and str(response.get("stdout", "")).strip() == "Service netd: found"
+                    and self._rootd_output(["pidof", "netd"], limit=64, deadline=deadline) == pid)
 
         if userspace_restart_observed:
             if restart_receipt is not None and self.regeneration_restart_receipt(
@@ -10101,6 +11593,21 @@ cat >/dev/null
         else:
             if remaining() <= 0:
                 return failure("soft_reboot_timeout")
+            previous_keystore_pid = self._rootd_output(["pidof", "keystore2"], limit=64, deadline=deadline)
+            if not previous_keystore_pid or not previous_keystore_pid.isdecimal() or int(previous_keystore_pid) <= 1:
+                return failure("soft_reboot_keystore_unavailable")
+            previous_netd_pid = self._rootd_output(["pidof", "netd"], limit=64, deadline=deadline)
+            if not previous_netd_pid or not previous_netd_pid.isdecimal() or int(previous_netd_pid) <= 1:
+                return failure("soft_reboot_netd_unavailable")
+            if getattr(self.cfg, "cold_profile", None) is not None:
+                owned, _ = self._owned_container_record(timeout=remaining())
+                if not isinstance(owned, Mapping):
+                    return failure("convergence_state_conflict")
+                ui_defaults = self._ensure_initial_boot_ui_defaults(
+                    str(owned.get("Id") or ""), timeout=remaining(10.0),
+                )
+                if ui_defaults.get("ok") is not True:
+                    return failure(str(ui_defaults.get("error") or "boot_ui_defaults_unavailable"))
             restart_commands = ["set -e", 'setprop sys.boot_completed ""']
             if restart_receipt is not None:
                 restart_commands.extend(
@@ -10134,13 +11641,117 @@ cat >/dev/null
                         "sync",
                     )
                 )
-            restart_commands.extend(
-                (
-                    "setprop ctl.restart vendor.ril-daemon",
-                    "setprop ctl.restart zygote",
-                )
-            )
+            restart_commands.append("setprop ctl.stop zygote")
             if exec_checked(";".join(restart_commands)) is None:
+                return failure("soft_reboot_exec_failed", service="zygote")
+            stopped = False
+            while time.monotonic() < deadline:
+                # A ctl.stop write is asynchronous. Observe both init's state and
+                # actual process absence before taking keystore offline.
+                barrier = exec_checked('test "$(getprop init.svc.zygote)" = stopped && '
+                                       'if pidof zygote zygote64 system_server >/dev/null; then exit 1; '
+                                       'else s=$?; test "$s" = 1; fi')
+                if barrier is not None:
+                    stopped = True
+                    break
+                time.sleep(min(0.25, remaining()))
+            if not stopped:
+                return failure("soft_reboot_zygote_stop_timeout")
+            # ctl.stop/start bypasses Android's reciprocal zygote/netd
+            # onrestart callbacks. Reset netd explicitly while the framework
+            # is absent, so its old NetworkIds cannot survive the new one.
+            # netd flushes the leased IPv6 address and routing rules during
+            # startup. Its readiness must precede the existing host lease
+            # owner, and that owner must precede cellular-ready: waiting for
+            # the address in this request would strand the stopped framework.
+            netd_budget = remaining(90.0)
+            if netd_budget <= 0:
+                return failure("soft_reboot_timeout")
+            netd_script = (
+                "set -e;"
+                "end=$(( $(date +%s) + " + str(max(1, int(netd_budget))) + " ));"
+                "setprop ctl.stop netd;"
+                "while :; do "
+                's=$(getprop init.svc.netd); p=$(pidof netd || true); '
+                '[ "$s" = stopped ] && [ -z "$p" ] && break; '
+                '[ "$(date +%s)" -lt "$end" ] || exit 91; sleep 0.1; done;'
+                "setprop ctl.start netd;"
+                "while :; do "
+                's=$(getprop init.svc.netd); p=$(pidof netd || true); '
+                'case "$p" in ""|*[!0-9]*) ready=0;; *) ready=1;; esac; '
+                '[ "$s" = running ] && [ "$ready" = 1 ] && [ "$p" != ' + shlex.quote(previous_netd_pid) + ' ] '
+                '&& [ "$(service check netd)" = "Service netd: found" ] && break; '
+                '[ "$(date +%s)" -lt "$end" ] || exit 92; sleep 0.1; done;'
+                'test "$(getprop init.svc.zygote)" = stopped;'
+                'if pidof zygote zygote64 system_server >/dev/null; then exit 93; '
+                'else s=$?; test "$s" = 1; fi'
+            )
+            reset = exec_checked(netd_script, timeout_ms=max(100, int(netd_budget * 1000)))
+            if reset is None:
+                return failure("soft_reboot_netd_reset_failed")
+            if not netd_ready(previous_netd_pid):
+                return failure("soft_reboot_netd_control_unverified")
+            # This is the same fail-closed owner used before official start:
+            # it verifies the current CID/interface/MAC/IPv4 against the
+            # manifest and restores only that lease's IPv6 and routes. It
+            # neither connects to nor requires an online proxy provider.
+            try:
+                quarantine = self.quarantine_proxy_for_lifecycle(deadline=deadline)
+            except Exception:
+                return failure("soft_reboot_network_quarantine_failed")
+            if (not isinstance(quarantine, dict) or quarantine.get("ok") is not True
+                    or quarantine.get("notPrepared") is True):
+                cause = quarantine.get("code", quarantine.get("error")) if isinstance(quarantine, dict) else None
+                return failure(
+                    "soft_reboot_network_quarantine_failed",
+                    **({"causeCode": cause} if isinstance(cause, str)
+                       and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", cause) else {}),
+                )
+            control_budget = remaining(90.0)
+            if control_budget <= 0:
+                return failure("soft_reboot_timeout")
+            control_result = self._rootd_exec(
+                "/system/bin/xenoid-netctl cellular-ready", token,
+                deadline=deadline, timeout_ms=max(100, int(control_budget * 1000)),
+            )
+            if (not isinstance(control_result, dict) or control_result.get("ok") is not True
+                    or control_result.get("exitCode") != 0):
+                # Preserve only the bounded native failure classification.
+                # Raw rootd output may contain private values and is omitted.
+                details = {}
+                if isinstance(control_result, dict):
+                    exit_code = control_result.get("exitCode")
+                    if type(exit_code) is int and -255 <= exit_code <= 255:
+                        details["rootExitCode"] = exit_code
+                    raw = control_result.get("stdout")
+                    if isinstance(raw, str) and len(raw) <= 4096:
+                        try:
+                            native = json.loads(raw)
+                        except (TypeError, ValueError):
+                            native = None
+                        if (isinstance(native, dict) and native.get("ok") is False
+                                and native.get("op") in {"cellular-ready-netd", "cellular-ready-rules", "cellular-ready-addresses", "cellular-init-control-rules"}
+                                and type(native.get("errno")) is int and 0 <= native["errno"] <= 4095):
+                            details.update(controlOp=native["op"], controlErrno=native["errno"])
+                return failure("soft_reboot_netd_control_failed", **details)
+            try:
+                control = json.loads(str(control_result.get("stdout", "")))
+            except (TypeError, ValueError):
+                return failure("soft_reboot_netd_control_unverified")
+            if (not isinstance(control, dict) or control.get("ok") is not True
+                    or control.get("op") != "cellular-init" or control.get("ifname") != "rmnet_data0"
+                    or type(control.get("controlRules")) is not int or control["controlRules"] < 2
+                    or not netd_ready(previous_netd_pid)):
+                return failure("soft_reboot_netd_control_unverified")
+            if exec_checked('test "$(getprop init.svc.zygote)" = stopped && '
+                            'if pidof zygote zygote64 system_server >/dev/null; then exit 1; '
+                            'else s=$?; test "$s" = 1; fi') is None:
+                return failure("soft_reboot_zygote_restart_unexpected")
+            if exec_checked("setprop ctl.restart keystore2") is None:
+                return failure("soft_reboot_exec_failed", service="keystore2")
+            if not wait_keystore(previous_keystore_pid):
+                return failure("soft_reboot_keystore_timeout")
+            if exec_checked("setprop ctl.restart vendor.ril-daemon;setprop ctl.start zygote") is None:
                 return failure("soft_reboot_exec_failed", service="zygote")
 
             booted = False
@@ -10156,31 +11767,12 @@ cat >/dev/null
                 time.sleep(min(1.0, remaining()))
             if not booted:
                 return failure("soft_reboot_timeout")
-        if exec_checked("setprop ctl.restart keystore2") is None:
-            return failure("soft_reboot_exec_failed", service="keystore2")
-        keystore_ready = False
-        while time.monotonic() < deadline:
-            service_state = self._rootd_output(
-                ["getprop", "init.svc.keystore2"],
-                limit=32,
-                deadline=deadline,
-            )
-            if service_state == "running":
-                checked = self._rootd_exec(
-                    "service check android.system.keystore2.IKeystoreService/default >/dev/null",
-                    token,
-                    deadline=deadline,
-                )
-                if (
-                    checked is not None
-                    and checked.get("ok") is True
-                    and checked.get("exitCode") == 0
-                ):
-                    keystore_ready = True
-                    break
-            time.sleep(min(0.25, remaining()))
-        if not keystore_ready:
+        # Both first completion and resume verify the service; neither can
+        # restart keystore once the replacement Android framework is running.
+        if not wait_keystore():
             return failure("soft_reboot_keystore_timeout")
+        if not netd_ready():
+            return failure("soft_reboot_netd_unavailable")
 
         # The daemon returns via its BOOT_COMPLETED receiver but stays at
         # transport_ready until the host re-runs the bootstrap sequence; that
@@ -11198,6 +12790,9 @@ cat >/dev/null
                         else {"ok": False, "error": "daemon_install_failed"}
                     )
                 continue
+            if name == "glesRenderer":
+                results[name] = self._stage_renderer(artifact_records)
+                continue
             if name in {"rootd", "proxySandbox"}:
                 # These owners deploy their pinned bytes while reconciling the
                 # authenticated control plane/proxy host transaction.
@@ -11251,6 +12846,81 @@ cat >/dev/null
             "components": results,
             **({} if ok else {"error": "component_deploy_failed"}),
         }
+
+    def renderer_status(self, artifact_records: Any = None) -> dict[str, Any]:
+        """Observe the real source/target and zygote mappings, without repair."""
+        container, _ = self._owned_container_record()
+        if not container:
+            return {"ok": False, "error": "graphics_runtime_unavailable"}
+        state = container.get("State") or {}
+        if state.get("Running") is not True:
+            return {"ok": False, "error": "graphics_runtime_unavailable"}
+        if artifact_records is None:
+            _, artifact_records, _ = self._observe_artifact_records()
+        result = (RootfsGraphicsOverlay(self).observe() if self.rootfs_graphics_patch_identity() is not None
+                  else RendererOverlay(self).observe(artifact_records))
+        epoch = {"containerId": container.get("Id"), "initPid": state.get("Pid"), "startedAt": state.get("StartedAt")}
+        process = self.docker_exec(["cat", "/proc/1/stat"], timeout=10)
+        try:
+            fields = str(process.get("stdout") or "").rpartition(")")[2].split()
+            ticks = int(fields[19])
+            if process.get("ok") is True and ticks > 0:
+                epoch["initStartTicks"] = ticks
+        except (ValueError, IndexError):
+            pass
+        return {**result, "runtime": epoch}
+
+    def reconcile_graphics(self, artifact_records: Any, expected_container_id: Optional[str] = None) -> dict[str, Any]:
+        if self.rootfs_graphics_patch_identity() is not None:
+            return RootfsGraphicsOverlay(self).observe()
+        return RendererOverlay(self).converge(artifact_records, expected_container_id)
+
+    def _stage_renderer(self, artifact_records: Any) -> dict[str, Any]:
+        """Import immutable artifact bytes into a private root-owned directory."""
+        if self.rootfs_graphics_patch_identity() is not None:
+            return RootfsGraphicsOverlay(self).observe()
+        overlay = RendererOverlay(self)
+        try:
+            output, descriptor = overlay._artifacts(artifact_records)
+        except (OSError, ValueError, TypeError):
+            return {"ok": False, "error": "graphics_artifact_unavailable"}
+        directory = f"/data/local/tmp/xenoid-renderer/objects/{output['sha256']}"
+        directories = ("/data/local/tmp/xenoid-renderer", "/data/local/tmp/xenoid-renderer/objects", directory)
+        prepare = "set -eu; " + " ".join(
+            f"if test -e {shlex.quote(path)}; then test -d {shlex.quote(path)}; test ! -L {shlex.quote(path)}; "
+            f"test \"$(stat -c '%u:%g:%a' {shlex.quote(path)})\" = 0:0:700; "
+            f"else mkdir -m 700 {shlex.quote(path)}; chown 0:0 {shlex.quote(path)}; fi;"
+            for path in directories
+        )
+        if self.docker_exec(["sh", "-c", prepare], timeout=20).get("ok") is not True:
+            return {"ok": False, "error": "graphics_stage_ownership_invalid"}
+        library, _, error = self._pinned_artifact_object("glesRenderer", artifact_records, output_path=_RENDERER_LIBRARY_OUTPUT)
+        descriptor_path, _, descriptor_error = self._pinned_artifact_object("glesRenderer", artifact_records, output_path=_RENDERER_MANIFEST_OUTPUT)
+        if error or descriptor_error or library is None or descriptor_path is None:
+            return {"ok": False, "error": "graphics_artifact_unavailable"}
+        staged = self._deploy_verified_helper(str(library), f"{directory}/libGLESv2_angle.so", mode=0o644)
+        if staged.get("ok") is not True:
+            return {"ok": False, "error": "graphics_stage_failed"}
+        token = secrets.token_hex(16)
+        temporary = f"/data/local/tmp/.xenoid-renderer-manifest-{token}"
+        uploaded = self.adb(["push", str(descriptor_path), temporary], timeout=30)
+        if uploaded.get("ok") is not True:
+            return {"ok": False, "error": "graphics_manifest_upload_failed"}
+        target = f"{directory}/libGLESv2_angle.so"
+        command = (
+            "set -eu; "
+            f"test ! -L {shlex.quote(temporary)}; "
+            f"test \"$(sha256sum {shlex.quote(temporary)} | cut -d' ' -f1)\" = {descriptor['sha256']}; "
+            f"chown 0:0 {shlex.quote(temporary)}; chmod 600 {shlex.quote(temporary)}; "
+            f"mv -f {shlex.quote(temporary)} {shlex.quote(directory + '/renderer-label.json')}; "
+            "context=$(ls -Zd /vendor/lib64/egl/libGLESv2_angle.so | awk '{print $1}'); "
+            f"case \"$context\" in u:object_r:*) chcon \"$context\" {shlex.quote(target)};; esac"
+        )
+        installed = self.docker_exec(["sh", "-c", command], timeout=30)
+        if installed.get("ok") is not True:
+            self.adb(["shell", "rm", "-f", temporary], timeout=15)
+            return {"ok": False, "error": "graphics_manifest_stage_failed"}
+        return {"ok": True, "staged": True, "sha256": output["sha256"], "manifestSha256": descriptor["sha256"]}
 
     @staticmethod
     def _convergence_action_name(action: Any) -> str:
@@ -11405,6 +13075,8 @@ cat >/dev/null
                     profile = json.loads(raw_profile)
                 except (UnicodeError, json.JSONDecodeError):
                     profile = None
+            if getattr(self.cfg, "cold_profile", None) is not None:
+                profile = selected_base_profile(getattr(self.cfg, "cold_profile", None), profile)
             if (
                 not isinstance(profile, Mapping)
                 or profile.get("schema") != "dev.xenoid.fingerprint/v1"
@@ -11601,6 +13273,15 @@ cat >/dev/null
         name = self._convergence_action_name(action)
         try:
             status = self.daemon_client().keybox_status(timeout=20.0)
+            if name == "reconcile" and status.get("ok") is not True:
+                # Status is observational: a failed bootstrap component keeps
+                # its error until the owning coordinator actually retries it.
+                # Reuse the same identity/epoch sequence; never clear or import
+                # Keybox state from the host or rotate a regeneration target.
+                bootstrap = self.reconcile_bootstrap()
+                if bootstrap.get("ok") is not True:
+                    return bootstrap
+                status = self.daemon_client().keybox_status(timeout=20.0)
         except Exception:
             return {"ok": False, "error": "keybox_daemon_unavailable"}
         if name in {"none", "reuse", "inspect", "matching"}:
@@ -12022,7 +13703,7 @@ cat >/dev/null
             ):
                 return self._proxy_failure(response["error"])
             return self._proxy_failure("engine_unavailable")
-        if response == {"ok": True}:
+        if response == {"ok": True} and action != "failure-policy":
             return response
         if (
             action == "check-control"
@@ -12034,6 +13715,15 @@ cat >/dev/null
             return response
         if action in {"quarantine", "cleanup"} and response == {"notPrepared": True, "ok": True}:
             return response
+        if action == "failure-policy" and set(response) == {"ok", "failurePolicy", "failurePolicyDigest"}:
+            try:
+                from .daemon_client import _failure_policy, _failure_policy_digest
+                policy = _failure_policy(response["failurePolicy"])
+                if response.get("ok") is True and response["failurePolicyDigest"] == _failure_policy_digest(policy):
+                    return response
+            except (ValueError, TypeError):
+                pass
+            return self._proxy_failure("engine_response_invalid")
         if action == "status" and self._proxy_valid_status(response):
             return response
         return self._proxy_failure("engine_response_invalid")
@@ -12052,13 +13742,24 @@ cat >/dev/null
             for capability in ("Dns", "Tcp", "Udp")
             for stage in ("Ingress", "Uplink", "Egress")
         )
+        optional_policy = {"failurePolicy", "failurePolicyDigest"}
+        policy_valid = True
+        if optional_policy & set(response):
+            try:
+                from .daemon_client import _failure_policy, _failure_policy_digest
+                policy = _failure_policy(response.get("failurePolicy"))
+                policy_valid = (optional_policy <= set(response) and policy is not None
+                    and response["failurePolicyDigest"] == _failure_policy_digest(policy))
+            except (ValueError, TypeError):
+                policy_valid = False
         return (
-            set(response)
+            set(response) - optional_policy
             == {
                 "ok", "instanceId", "resourceTag", "runtimeEpoch", "generation",
                 "manifestDigest", "phase", "structuralApplied", "dataPlaneVerified",
                 "capabilities", "counters", "selectedNode", "nodeCount",
             }
+            and policy_valid
             and response.get("ok") is True
             and all(isinstance(response.get(name), str) for name in ("instanceId", "resourceTag", "runtimeEpoch"))
             and isinstance(response.get("generation"), int)

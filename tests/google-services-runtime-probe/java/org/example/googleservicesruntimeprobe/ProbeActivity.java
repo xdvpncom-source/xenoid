@@ -161,8 +161,12 @@ public final class ProbeActivity extends Activity {
             packages, name, PackageManager.GET_SIGNATURES, false);
         JSONArray signingInfoSigners = packageSigners(
             packages, name, PackageManager.GET_SIGNING_CERTIFICATES, true);
-        boolean signerMatches = exactSingle(legacySigners, expectedSigner)
-            && exactSingle(signingInfoSigners, expectedSigner);
+        JSONObject storeSigning = PLAY_STORE.equals(name)
+            ? inspectStoreSigning(packages, name, app, legacySigners, signingInfoSigners, expectedSigner)
+            : null;
+        boolean signerMatches = storeSigning == null
+            ? exactSingle(legacySigners, expectedSigner) && exactSingle(signingInfoSigners, expectedSigner)
+            : storeSigning.getBoolean("signerMatches");
         boolean enabled = app != null && app.enabled;
         boolean system = app != null && (app.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
         boolean ok = enabled && system && versionMatches && signerMatches;
@@ -176,9 +180,49 @@ public final class ProbeActivity extends Activity {
         out.put("legacySignersSha256", legacySigners);
         out.put("signingInfoSha256", signingInfoSigners);
         out.put("signerMatches", signerMatches);
+        if (storeSigning != null) {
+            for (String field : new String[] {"currentApkContentsSignersSha256", "hasMultipleSigners",
+                    "apkContentsSignerCount", "updatedSystemApp", "codePath"}) {
+                out.put(field, storeSigning.get(field));
+            }
+        }
         out.put("ok", ok);
         out.put("error", ok ? JSONObject.NULL : "component_mismatch");
         return out;
+    }
+
+    private JSONObject inspectStoreSigning(
+            PackageManager packages, String name, ApplicationInfo app,
+            JSONArray legacy, JSONArray history, String factorySigner) throws Exception {
+        PackageInfo signed = packages.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES);
+        boolean multiple = signed.signingInfo == null || signed.signingInfo.hasMultipleSigners();
+        Signature[] current = signed.signingInfo == null
+            ? new Signature[0] : signed.signingInfo.getApkContentsSigners();
+        if (current == null) current = new Signature[0];
+        JSONArray currentDigests = new JSONArray();
+        for (Signature signature : current) currentDigests.put(sha256(signature.toByteArray()));
+        boolean updated = app != null && (app.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+        boolean matches = !multiple && current.length == 1
+            && exactSingle(legacy, factorySigner)
+            && containsSigner(history, factorySigner)
+            && containsSigner(history, currentDigests.getString(0))
+            && (updated || (exactSingle(currentDigests, factorySigner)
+                && exactSingle(history, factorySigner)));
+        JSONObject out = new JSONObject();
+        out.put("currentApkContentsSignersSha256", currentDigests);
+        out.put("hasMultipleSigners", multiple);
+        out.put("apkContentsSignerCount", current.length);
+        out.put("updatedSystemApp", updated);
+        out.put("codePath", app == null || app.sourceDir == null ? JSONObject.NULL : app.sourceDir);
+        out.put("signerMatches", matches);
+        return out;
+    }
+
+    private static boolean containsSigner(JSONArray values, String expected) throws Exception {
+        for (int index = 0; index < values.length(); index++) {
+            if (expected.equals(values.getString(index))) return true;
+        }
+        return false;
     }
 
     private JSONArray packageSigners(

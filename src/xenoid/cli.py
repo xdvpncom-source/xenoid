@@ -12,6 +12,7 @@ import secrets
 import stat
 import sys
 import time
+from dataclasses import replace
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Mapping, Optional
@@ -23,6 +24,7 @@ from .convergence import ConvergenceExecutor, ConvergencePlan
 from .artifacts import ALL_TARGETS, TARGETS, ArtifactBuilder, ArtifactError
 from .cellular import CellularError, encode_profile_v1
 from .config import (
+    config_dict,
     InstanceError,
     delete_instance_record,
     initialize_instance,
@@ -38,6 +40,7 @@ from .daemon_client import (
     KEYBOX_MAX_SOURCE_BYTES,
     PROXY_MAX_SOURCE_BYTES,
     DaemonClient,
+    wait_for_proxy_check,
 )
 from .doctor import build_doctor_report
 from .device_identity import (
@@ -395,7 +398,44 @@ def _prepare_google_assets_for_up(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
+def _initial_proxy_bootstrap(args: argparse.Namespace) -> Optional[dict[str, Any]]:
+    from .proxy_bootstrap import ProxyBootstrapError, make_request
+    from .proxy_source import load_proxy_routing_policy
+
+    path = getattr(args, "initial_proxy_file", None)
+    kind = getattr(args, "initial_proxy_kind", None)
+    pin = getattr(args, "initial_proxy_sha256", None)
+    udp = getattr(args, "initial_proxy_udp", True)
+    ipv6 = getattr(args, "initial_proxy_ipv6", True)
+    insecure = getattr(args, "initial_proxy_allow_insecure_http", False)
+    enabled = getattr(args, "initial_proxy_enable", True)
+    name = getattr(args, "initial_proxy_name", "")
+    if path is None:
+        if kind is not None or pin is not None or not udp or not ipv6 or insecure or not enabled or name:
+            raise ProxyBootstrapError("proxy_bootstrap_file_required")
+        return None
+    if kind is None or not isinstance(pin, str) or re.fullmatch("[0-9a-f]{64}", pin) is None:
+        raise ProxyBootstrapError("proxy_bootstrap_source_pin_required")
+    try:
+        policy = load_proxy_routing_policy().get("failure_policy")
+    except (OSError, ValueError, TypeError) as error:
+        raise ProxyBootstrapError("proxy_bootstrap_policy_invalid") from error
+    request = make_request(args.context.instance_id, Path(path), kind=kind,
+        udp_allowed=udp, ipv6_allowed=ipv6, allow_insecure_http=insecure, failure_policy=policy,
+        enabled=enabled, selected_node=name)
+    if request["sourceSha256"] != pin:
+        raise ProxyBootstrapError("proxy_bootstrap_source_changed")
+    return request
+
+
 def cmd_up(args: argparse.Namespace) -> int:
+    from .proxy_bootstrap import ProxyBootstrapError
+
+    try:
+        initial_proxy = _initial_proxy_bootstrap(args)
+    except ProxyBootstrapError as exc:
+        print_json({"command": "up", "ok": False, "code": exc.code, "error": exc.code})
+        return 1
     manager = runtime(args)
     engine = (
         {"ok": manager.engine_reachable(), "started": False, "error": "engine_unavailable"}
@@ -429,6 +469,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         except IdentityError as exc:
             return _regeneration_exception_result(args.context, exc), None
         if regeneration is not None:
+            if initial_proxy is not None:
+                return {"ok": False, "error": "proxy_bootstrap_not_fresh"}, None
             if bool(args.dry_run):
                 return _regeneration_dry_run_result(regeneration), None
             try:
@@ -447,12 +489,11 @@ def cmd_up(args: argparse.Namespace) -> int:
         )
         executor = ConvergenceExecutor(manager)
         with command_timeout(_UP_TIMEOUT_SECONDS):
-            return executor.run(
-                progress=_write_up_progress,
-                skip_build=bool(args.skip_build),
-                dry_run=bool(args.dry_run),
-                regeneration_capability=capability,
-            ), None
+            options = {"progress": _write_up_progress, "skip_build": bool(args.skip_build),
+                       "dry_run": bool(args.dry_run), "regeneration_capability": capability}
+            if initial_proxy is not None:
+                options["proxy_bootstrap"] = initial_proxy
+            return executor.run(**options), None
 
     # The journal decision and any resume must share the operation lock even
     # for a dry run: a concurrent regeneration could otherwise prepare and
@@ -647,7 +688,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             "ok": True,
             "instance": context.public_dict(),
             "slot": lease.slot,
-            "config": cfg,
+            "config": config_dict(cfg),
         }
     )
     return 0
@@ -700,11 +741,52 @@ def cmd_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_renderer_status(args: argparse.Namespace) -> int:
+    result = runtime(args).renderer_status()
+    print_json({"schema": "dev.xenoid.renderer/v1", **result})
+    return 0 if result.get("ok") else 1
+
+
+def cmd_renderer_configure(args: argparse.Namespace) -> int:
+    """Persist a runtime preference, then use the sole convergence owner."""
+    # Runtime preferences must not change an already pinned convergence plan.
+    # Finish that transaction through ordinary up, then retry configuration.
+    from .convergence import ConvergenceJournal, ConvergenceError
+    try:
+        retained = ConvergenceJournal.for_manager(runtime(args)).load()
+    except ConvergenceError as error:
+        print_json({"ok": False, "error": error.code})
+        return 1
+    if retained is not None:
+        print_json({"ok": False, "error": "graphics_convergence_pending", "deferred": True})
+        return 1
+    try:
+        payload = sys.stdin.buffer.read(4097)
+        if len(payload) > 4096:
+            raise ValueError
+        value = json.loads(payload)
+        if not isinstance(value, dict) or set(value) != {"renderer_label"}:
+            raise ValueError
+        label = value["renderer_label"]
+        if label == "native":
+            label = None
+        cfg = replace(args.config, graphics_renderer=label)
+        # save_config validates before replacing the old config atomically.
+        save_config(args.context, cfg)
+    except (ValueError, TypeError, UnicodeError):
+        print_json({"ok": False, "error": "graphics_renderer_invalid"})
+        return 1
+    args.config = cfg
+    args.dry_run = False
+    args.skip_build = bool(getattr(args, "skip_build", False))
+    return cmd_up(args)
+
+
 def cmd_config_show(args: argparse.Namespace) -> int:
     print_json({
         "ok": True,
         "instance": args.context.public_dict(),
-        "config": args.config,
+        "config": config_dict(args.config),
     })
     return 0
 
@@ -724,7 +806,7 @@ def cmd_config_set(args: argparse.Namespace) -> int:
     print_json({
         "ok": True,
         "instance": args.context.public_dict(),
-        "config": cfg,
+        "config": config_dict(cfg),
     })
     return 0
 
@@ -1514,9 +1596,45 @@ def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
 
 
 def cmd_proxy_status(args: argparse.Namespace) -> int:
-    result = _call_proxy_controller(
-        args,
-        lambda controller: controller.status(check=args.check),
+    if not args.check:
+        result = _call_proxy_controller(
+            args, lambda controller: controller.status(check=False),
+        )
+        return _emit_proxy_result(result)
+    # This command owns its preparation lock instead of main() retaining it
+    # across an optional external diagnostic. Legacy convergence stays locked.
+    with cli_operation_lock(args):
+        _refresh_instance_under_lock(args)
+        args._operation_lock_held = True
+        try:
+            blocked = _reject_unrelated_regeneration_mutation(args)
+            if blocked is not None:
+                print_json(blocked)
+                return 1
+            manager = runtime(args)
+            manager.migrate_legacy_token_state()
+            client = daemon(args, manager)
+            current = client.proxy_status()
+            if current.get("ok") is not True:
+                return _emit_proxy_result(current)
+            if current.get("failurePolicy") is None:
+                result = _call_proxy_controller(
+                    args, lambda controller: controller.status(check=True),
+                )
+                return _emit_proxy_result(result)
+            controller = ProxyController(
+                args.context, args.config, args.lease, manager, client,
+            )
+            requested = controller.begin_diagnostic()
+        finally:
+            args._operation_lock_held = False
+    if requested.get("ok") is not True:
+        return _emit_proxy_result(requested)
+    result = wait_for_proxy_check(
+        client,
+        expected_check_id=requested["checkId"],
+        expected_generation=requested["generation"],
+        expected_runtime_epoch=requested["runtimeEpoch"],
     )
     return _emit_proxy_result(result)
 
@@ -2651,9 +2769,17 @@ def _generate_bluetooth_address(before: str) -> str:
         if candidate != before:
             return candidate
 
-def _generate_device_name(before: str) -> str:
+def _generate_device_name(
+    before: str,
+    *,
+    cold_profile: Any = None,
+) -> str:
+    model = "Pixel 6 Pro"
+    if cold_profile is not None:
+        from .cold_profile import selected_base_profile
+        model = selected_base_profile(cold_profile, None)["build"]["model"]
     while True:
-        candidate = "Pixel 6 Pro " + secrets.token_hex(3).upper()
+        candidate = model + " " + secrets.token_hex(3).upper()
         if candidate != before:
             return candidate
 
@@ -2796,6 +2922,10 @@ def _regeneration_base_profile(
             profile = json.loads(raw)
         except (UnicodeError, json.JSONDecodeError):
             profile = None
+    cold_profile = getattr(manager.cfg, "cold_profile", None)
+    if cold_profile is not None:
+        from .cold_profile import selected_base_profile
+        profile = selected_base_profile(cold_profile, profile)
     if not isinstance(profile, dict) or profile.get("schema") != "dev.xenoid.fingerprint/v1":
         canonical = (
             manager.context.project_root
@@ -3200,8 +3330,11 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
     journal = RegenerationJournal(context)
     manager = runtime(args)
     state = journal.load()
+    identity_hook = getattr(args, "_identity_reservation_hook", None)
     resumed = state is not None
     if state is not None:
+        if identity_hook is not None:
+            identity_hook.resume(state)
         engine = manager.ensure_engine_started()
         if engine.get("ok") is not True:
             return _regeneration_result(
@@ -3260,7 +3393,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
         manager.assert_regeneration_single_user()
     if state is None:
         identity = identity_store.load()
-        transaction_id = secrets.token_hex(16)
+        transaction_id = identity_hook.transaction_id() if identity_hook is not None else secrets.token_hex(16)
         # Deterministic host-only gates run before anything can mutate: the
         # Google provider/binding preflight reads only local state, and the
         # runtime preflight accepts only a verified no-op dry-run plan.
@@ -3290,34 +3423,70 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
                 "device identity must be initialized before regeneration",
             )
         before = manager.regeneration_snapshot()
-        sim_epoch = secrets.token_hex(16)
-        while sim_epoch == before["simEpoch"]:
+        def new_target():
             sim_epoch = secrets.token_hex(16)
-        statfs_fsid = secrets.token_hex(8)
-        while statfs_fsid == before["statfsFsid"] or int(statfs_fsid, 16) == 0:
+            while sim_epoch == before["simEpoch"]:
+                sim_epoch = secrets.token_hex(16)
             statfs_fsid = secrets.token_hex(8)
-        drm_id = secrets.token_hex(16)
-        while drm_id == before["drmDeviceUniqueId"]:
+            while statfs_fsid == before["statfsFsid"] or int(statfs_fsid, 16) == 0:
+                statfs_fsid = secrets.token_hex(8)
             drm_id = secrets.token_hex(16)
-        location_target = LocationStateStore(
-            context.state_root, manager.cfg.network_dns_servers
-        ).regeneration_target(sim_epoch)
-        stable_target = generate_stable_target(identity["stable"])
-        target = {
-            "stableDigest": stable_identity_digest(stable_target),
-            "stable": stable_target,
-            "simEpoch": sim_epoch,
-            "locationProfileDigest": location_target["profileDigest"],
-            "bootId": generate_boot_id(),
-            "statfsFsid": statfs_fsid,
-            "bluetoothAddress": _generate_bluetooth_address(before["bluetoothAddress"]),
-            "deviceName": _generate_device_name(before["deviceName"]),
-            "hostname": _generate_hostname(before["hostname"]),
-            "googleBindingDigest": before["googleBindingDigest"],
-            "drmDeviceUniqueId": drm_id,
-        }
+            while drm_id == before["drmDeviceUniqueId"]:
+                drm_id = secrets.token_hex(16)
+            location_options = {}
+            for option, attribute in (("country", "location_country"),
+                                      ("timezone", "location_timezone"),
+                                      ("locales", "location_locales")):
+                value = getattr(args, attribute, None)
+                if value is not None:
+                    location_options[option] = value
+            randomize_carrier = getattr(args, "randomize_carrier", False)
+            if type(randomize_carrier) is not bool:
+                raise LocationError("device_regeneration_state_invalid")
+            if randomize_carrier:
+                location_options["randomize_carrier"] = True
+            location_store = LocationStateStore(
+                context.state_root, manager.cfg.network_dns_servers
+            )
+            # Only a new candidate selects the expanded US pool. Existing
+            # journals retain their exact locationTarget; unpinned legacy
+            # replays keep regeneration_target's version-one derivation.
+            selected_country = location_options.get("country")
+            if selected_country is None:
+                selected_country = location_store.load()["desiredCountry"]
+            if normalize_country(selected_country) == "US":
+                location_options["msisdn_generation_version"] = 2
+            location_target = location_store.regeneration_target(sim_epoch, **location_options)
+            stable_target = generate_stable_target(identity["stable"])
+            target = {
+                "stableDigest": stable_identity_digest(stable_target),
+                "stable": stable_target,
+                "simEpoch": sim_epoch,
+                "locationProfileDigest": location_target["profileDigest"],
+                "bootId": generate_boot_id(),
+                "statfsFsid": statfs_fsid,
+                "bluetoothAddress": _generate_bluetooth_address(before["bluetoothAddress"]),
+                "deviceName": _generate_device_name(
+                    before["deviceName"],
+                    cold_profile=getattr(manager.cfg, "cold_profile", None),
+                ),
+                "hostname": _generate_hostname(before["hostname"]),
+                "googleBindingDigest": before["googleBindingDigest"],
+                "drmDeviceUniqueId": drm_id,
+            }
+            if location_options:
+                # The native journal, not later CLI options or mutable country
+                # defaults, owns the complete target throughout crash recovery.
+                target["locationTarget"] = location_target
+            if identity_hook is not None:
+                identity_hook.location_target(location_target)
+            return target
+
+        target = identity_hook.reserve(before, new_target) if identity_hook is not None else new_target()
         # The journal owns every fixed target before any identity store
         state = journal.prepare(transaction_id, before, target)
+        if identity_hook is not None:
+            identity_hook.prepared(state)
     else:
         pending = identity_store.load()
         pending_stable = (
@@ -3570,6 +3739,8 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
             expected_profile_digest=str(
                 state["target"]["locationProfileDigest"]
             ),
+            **({"target": state["target"]["locationTarget"]}
+               if "locationTarget" in state["target"] else {}),
         )
         epoch = manager._daemon_runtime_epoch()
         if epoch is None:
@@ -4077,6 +4248,14 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("up", help="converge the complete Xenoid production runtime")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--skip-build", action="store_true", help="validate and use existing artifact records without compiling")
+    s.add_argument("--initial-proxy-file", type=Path, help="private persistent source for a fresh runtime; imported before startup egress is released")
+    s.add_argument("--initial-proxy-sha256", help="exact SHA-256 of the initial private source")
+    s.add_argument("--initial-proxy-kind", choices=("endpoint", "uri_list", "clash", "subscription"))
+    s.add_argument("--initial-proxy-udp", action=argparse.BooleanOptionalAction, default=True)
+    s.add_argument("--initial-proxy-ipv6", action=argparse.BooleanOptionalAction, default=True)
+    s.add_argument("--initial-proxy-allow-insecure-http", action="store_true")
+    s.add_argument("--initial-proxy-enable", action=argparse.BooleanOptionalAction, default=True)
+    s.add_argument("--initial-proxy-name", default="")
     s.set_defaults(func=cmd_up)
 
 
@@ -4434,6 +4613,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     proxy_reconcile.set_defaults(func=cmd_proxy_reconcile)
 
+    s = sub.add_parser("renderer", help="manage the reported GLES renderer label (software backend is unchanged)")
+    renderer = s.add_subparsers(required=True)
+    rs = renderer.add_parser("status", help="observe owned binding and real zygote mappings")
+    rs.set_defaults(func=cmd_renderer_status)
+    rc = renderer.add_parser("configure", help="save a reported label and converge through up")
+    rc.add_argument("--json-stdin", action="store_true", required=True)
+    rc.add_argument("--skip-build", action="store_true")
+    rc.set_defaults(func=cmd_renderer_configure)
+
     s = sub.add_parser("camera", help="configure Android-owned camera media")
     camera = s.add_subparsers(required=True)
     camera_status = camera.add_parser("status", help="show camera source and activation status")
@@ -4560,6 +4748,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     rg.add_argument("--dry-run", action="store_true", help="show the rotation plan without changing anything")
+    rg.add_argument("--location-country", help="country fixed into this new regeneration's radio profile")
+    rg.add_argument("--location-timezone", help="catalog timezone fixed into the new radio profile")
+    rg.add_argument("--location-locale", dest="location_locales", action="append",
+                    help="catalog locale in ordered preference list; repeat for multiple locales")
+    rg.add_argument("--randomize-carrier", action="store_true",
+                    help="select a catalog carrier from the new SIM epoch, avoiding the current carrier when possible")
     rg.set_defaults(func=cmd_device_regenerate)
 
     s = sub.add_parser("automation", help="automation tasks")
@@ -4691,6 +4885,7 @@ def build_parser() -> argparse.ArgumentParser:
 _READ_ONLY_INSTANCE_COMMANDS = frozenset({
     "cmd_doctor",
     "cmd_config_show",
+    "cmd_renderer_status",
     "cmd_google_services_status",
     "cmd_google_services_registry",
     "cmd_logs",
@@ -4798,6 +4993,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "instance_identity_mismatch",
                     "instance identity changed during an operation",
                 )
+        if args.func is cmd_proxy_status and bool(getattr(args, "check", False)):
+            return int(args.func(args))
         if _command_mutates_instance(args):
             with cli_operation_lock(args):
                 _refresh_instance_under_lock(args)

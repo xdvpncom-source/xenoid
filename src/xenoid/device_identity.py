@@ -356,7 +356,9 @@ def _validate_regeneration_target(
     raw: Any,
     before: Mapping[str, Any],
 ) -> dict[str, Any]:
-    if not isinstance(raw, Mapping) or set(raw) != _REGENERATION_TARGET_KEYS:
+    if (not isinstance(raw, Mapping)
+            or set(raw) not in (_REGENERATION_TARGET_KEYS,
+                               _REGENERATION_TARGET_KEYS | {"locationTarget"})):
         raise IdentityError(
             "device_regeneration_state_invalid",
             "invalid device regeneration target-state",
@@ -375,6 +377,16 @@ def _validate_regeneration_target(
         "hostname": _regeneration_text(raw["hostname"], _HOSTNAME),
         "googleBindingDigest": _regeneration_digest(raw["googleBindingDigest"]),
     }
+    if "locationTarget" in raw:
+        from .location import LocationError, validate_regeneration_location_target
+        try:
+            target["locationTarget"] = validate_regeneration_location_target(
+                raw["locationTarget"], sim_epoch=target["simEpoch"],
+                profile_digest=target["locationProfileDigest"],
+            )
+        except (LocationError, KeyError, TypeError, ValueError) as error:
+            raise IdentityError("device_regeneration_state_invalid",
+                                "invalid journaled location target") from error
     if stable_identity_digest(stable) != target["stableDigest"]:
         raise IdentityError(
             "device_regeneration_state_invalid",
@@ -1182,6 +1194,78 @@ def public_identity_state(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def initial_runtime_identity(stable, model):
+    """Deterministic initial sidecars from already-owned stable identity."""
+    serial = stable["serial"]
+    android_id = stable.get("androidId", stable.get("android_id"))
+    if (not isinstance(serial, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{5,31}", serial) is None
+            or not isinstance(android_id, str) or re.fullmatch(r"[0-9a-f]{16}", android_id) is None
+            or not isinstance(model, str) or re.fullmatch(r"[ -~]{1,50}", model) is None):
+        raise ValueError("initial_identity_input_invalid")
+    seed = b"xenoid.initial-runtime/v1\0" + serial.encode("ascii") + b"\0" + android_id.encode("ascii") + b"\0"
+    def derive(name):
+        return hashlib.sha256(seed + name).hexdigest()
+    fsid = derive(b"statfs")[:16]
+    return {"statfs_fsid": fsid if int(fsid, 16) else "0000000000000001",
+            "hostname": "android-" + derive(b"hostname")[:16],
+            "device_name": model + " " + derive(b"device-name")[:12].upper()}
+
+
+def _converge_initial_runtime(runtime, client, stable, profile):
+    expected = initial_runtime_identity(stable, profile["build"]["model"])
+    # The cold-image publisher owns these leaves. Do not invent or repair an
+    # existing image here; failed/partial publication remains a visible error.
+    probe = runtime.docker_exec(["sh", "-c", "set -eu; d=/data/local/tmp/xenoid-profile; "
+        "cat $d/statfs_fsid; cat $d/hostname; cat $d/device_name"], timeout=10)
+    if probe.get("ok") is not True or probe.get("stdout", "").splitlines() != list(expected.values()):
+        return {"ok": False, "error": "initial_identity_seed_mismatch"}
+    fsid = runtime.shared_protection_manager().statfs_fsid_status()
+    if (fsid.get("ok") is not True or fsid.get("running") is not True
+            or fsid.get("stagedValid") is not True or fsid.get("published") is not True
+            or fsid.get("staged") != expected["statfs_fsid"] or fsid.get("kernel") != expected["statfs_fsid"]):
+        return {"ok": False, "error": "initial_identity_fsid_unpublished"}
+    for field, value in (("net.hostname", expected["hostname"]), ("device_name", expected["device_name"])):
+        result = client.set_fingerprint_field(field, value)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return {"ok": False, "error": "initial_identity_field_failed"}
+    check = runtime.docker_exec(["sh", "-c", "set -eu; getprop net.hostname; settings get global device_name"], timeout=10)
+    if check.get("ok") is not True or check.get("stdout", "").splitlines() != [expected["hostname"], expected["device_name"]]:
+        return {"ok": False, "error": "initial_identity_readback_failed"}
+    return {"ok": True}
+
+
+def _converge_staged_hostname(runtime, client):
+    """Republish this instance's existing hostname; never allocate an identity."""
+    command = ("set -eu; p=/data/local/tmp/xenoid-profile/hostname; "
+               "[ -f \"$p\" ]; [ ! -L \"$p\" ]; "
+               "stat -c '%u %g %a %h' \"$p\"; cat \"$p\"")
+
+    def staged():
+        result = runtime.docker_exec(["sh", "-c", command], timeout=10)
+        lines = result.get("stdout", "").splitlines() if result.get("ok") is True else []
+        if (len(lines) != 2 or lines[0] != "0 0 600 1"
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", lines[1]) is None):
+            return None
+        return lines[1]
+
+    expected = staged()
+    if expected is None:
+        return {"ok": False, "error": "staged_hostname_invalid"}
+    current = runtime.docker_exec(["getprop", "net.hostname"], timeout=10)
+    if current.get("ok") is not True:
+        return {"ok": False, "error": "staged_hostname_readback_failed"}
+    if current.get("stdout", "").strip() == expected:
+        return {"ok": True, "unchanged": True}
+    applied = client.set_fingerprint_field("net.hostname", expected)
+    if not isinstance(applied, dict) or applied.get("ok") is not True:
+        return {"ok": False, "error": "staged_hostname_apply_failed"}
+    current = runtime.docker_exec(["getprop", "net.hostname"], timeout=10)
+    if (current.get("ok") is not True or current.get("stdout", "").strip() != expected
+            or staged() != expected):
+        return {"ok": False, "error": "staged_hostname_readback_failed"}
+    return {"ok": True, "unchanged": False}
+
+
 def converge_instance_identity(
     context: InstanceContext,
     runtime: IdentityRuntime,
@@ -1200,6 +1284,10 @@ def converge_instance_identity(
             key in candidates and candidates[key]
             for key in ("androidId", "android_id", "serial", "imei", "imeisv")
         )
+    initial_runtime = (not adopted and not rotate_stable and state["active"] is None
+        and state["pendingStable"] is None and profile.get("build", {}).get("device") == "bluejay"
+        and not any((context.state_root / name).exists() or (context.state_root / name).is_symlink()
+                    for name in (REGENERATE_FILENAME, *_LEGACY_JOURNAL_MARKERS)))
     if rotate_stable:
         state = store.rotate_stable()
     container_id = runtime.location_runtime_container_id()
@@ -1227,6 +1315,19 @@ def converge_instance_identity(
             "identity": public_identity_state(state),
             "apply": result,
         }
+    if initial_runtime:
+        initial = _converge_initial_runtime(runtime, client, state["stable"], profile)
+        if initial.get("ok") is not True:
+            return {"ok": False, "error": initial["error"], "identity": public_identity_state(state), "apply": result}
+    # Applied identities also lose net.hostname on a recreated Android runtime.
+    # A pending GEN keeps exclusive ownership of its staged target and replay.
+    if (not rotate_stable and state["pendingStable"] is None
+            and profile.get("build", {}).get("device") == "bluejay"
+            and not any((context.state_root / name).exists() or (context.state_root / name).is_symlink()
+                        for name in (REGENERATE_FILENAME, *_LEGACY_JOURNAL_MARKERS))):
+        hostname = _converge_staged_hostname(runtime, client)
+        if hostname.get("ok") is not True:
+            return {"ok": False, "error": hostname["error"], "identity": public_identity_state(state), "apply": result}
     committed = store.mark_applied(boot["containerEpoch"])
     return {
         "ok": True,

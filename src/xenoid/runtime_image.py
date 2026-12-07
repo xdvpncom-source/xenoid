@@ -24,9 +24,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from threading import Event
 
-from .artifacts import ArtifactBuilder, ArtifactError, ArtifactSnapshot
+from .artifacts import ArtifactBuilder, ArtifactError, ArtifactSnapshot, CONSUMER_TARGETS, PROFILE_RUNTIME_TARGETS
 from .process import run_bounded
 from .util import android_sdk_dir
+from .cold_profile import (PROFILE_ARTIFACT_OUTPUTS, canonical as cold_canonical,
+                           normalize_cold_profile, profile_digest, validate_google_profile)
 
 
 RUNTIME_IMAGE_SCHEMA = "dev.xenoid.runtime-image/v1"
@@ -812,6 +814,7 @@ class RuntimeImageBuilder:
         artifact_builder: ArtifactBuilder | None = None,
         runner: Callable[..., Any] | None = None,
         engine_lock: Any = None,
+        cold_profile: Mapping[str, Any] | None = None,
     ) -> None:
         try:
             root = Path(project_root).expanduser().resolve(strict=True)
@@ -829,6 +832,7 @@ class RuntimeImageBuilder:
         self.artifact_builder = artifact_builder or ArtifactBuilder(root)
         self._runner = runner
         self._engine_lock = engine_lock
+        self._cold_profile = normalize_cold_profile(cold_profile)
         self._cache_root = root / ".xenoid" / "cache" / "runtime-images"
         self._local_lock_root = root / ".xenoid" / "locks" / "runtime-images"
         self._ensure_private_directory(self._cache_root)
@@ -1081,9 +1085,13 @@ class RuntimeImageBuilder:
                 self._remove_tree_if_owned(work_root)
 
     def _prepare_input(self, base_image: str, google_spec: Any) -> _PreparedInput:
+        validate_google_profile(getattr(self, "_cold_profile", None), google_spec)
         base = self._resolve_base(base_image)
         try:
-            snapshot = self.artifact_builder.snapshot("runtimeContext")
+            snapshot = self.artifact_builder.snapshot(
+                (*CONSUMER_TARGETS["runtimeContext"], *PROFILE_RUNTIME_TARGETS)
+                if getattr(self, "_cold_profile", None) is not None else "runtimeContext"
+            )
         except ArtifactError as exc:
             raise RuntimeImageError("runtime_image_artifact_snapshot_invalid") from exc
         if not isinstance(snapshot, ArtifactSnapshot):
@@ -1205,7 +1213,23 @@ class RuntimeImageBuilder:
                 relative = path.relative_to(self.project_root).as_posix()
                 files.append({"path": relative, "sha256": _hash_regular_file(path)})
         files.sort(key=lambda item: item["path"].encode("utf-8"))
-        return {"files": files}
+        result = {"files": files}
+        if getattr(self, "_cold_profile", None) is not None:
+            result["coldProfile"] = {
+                "templateSha256": profile_digest(self._cold_profile),
+                "version": "profile-runtime/v1",
+                "generatorFiles": [
+                    {"path": relative, "sha256": _hash_regular_file(self.project_root / relative)}
+                    for relative in (
+                        "profiles/runtime-v1/scripts/make-runtime-context.sh",
+                        "profiles/runtime-v1/scripts/patch-runtime-props.py",
+                        "src/xenoid/cold_profile.py",
+                        "scripts/seed-cold-profile.py",
+                        "scripts/seed-profile-boot-id.py",
+                    )
+                ],
+            }
+        return result
 
     def _google_inputs(self, google_spec: Any) -> dict[str, Any]:
         if google_spec is None:
@@ -1529,6 +1553,27 @@ class RuntimeImageBuilder:
             except ArtifactError as exc:
                 raise RuntimeImageError("runtime_image_artifact_snapshot_invalid") from exc
             environment = self._command_env()
+            # Only the hashed per-instance contract can select a cold profile.
+            environment.pop("XENOID_COLD_PROFILE", None)
+            environment.pop("XENOID_COLD_PROFILE_SHA256", None)
+            if getattr(self, "_cold_profile", None) is not None:
+                path = stage_root / "cold-profile.json"
+                path.write_bytes(cold_canonical(self._cold_profile))
+                path.chmod(0o600)
+                environment["XENOID_COLD_PROFILE"] = str(path)
+                environment["XENOID_COLD_PROFILE_SHA256"] = profile_digest(self._cold_profile)
+                expected_paths = set(PROFILE_ARTIFACT_OUTPUTS.values())
+                artifact_hashes = {
+                    output.path: output.sha256
+                    for record in prepared.snapshot.records
+                    for output in record.outputs if output.path in expected_paths
+                }
+                if set(artifact_hashes) != expected_paths:
+                    raise RuntimeImageError("runtime_image_profile_artifact_missing")
+                artifact_manifest = stage_root / "profile-artifacts.json"
+                artifact_manifest.write_text(json.dumps(artifact_hashes, sort_keys=True))
+                artifact_manifest.chmod(0o600)
+                environment["XENOID_PROFILE_ARTIFACT_MANIFEST"] = str(artifact_manifest)
             environment.update(
                 {
                     "LC_ALL": "C",
@@ -1560,7 +1605,9 @@ class RuntimeImageBuilder:
                     )
                 except Exception as exc:
                     raise RuntimeImageError("runtime_image_google_input_invalid") from exc
-            command = (str(self.project_root / "scripts" / "make-runtime-context.sh"), base_tag, str(destination))
+            generator = ("profiles/runtime-v1/scripts/make-runtime-context.sh"
+                         if getattr(self, "_cold_profile", None) is not None else "scripts/make-runtime-context.sh")
+            command = (str(self.project_root / generator), base_tag, str(destination))
             result = self._run(command, env=environment, cwd=self.project_root)
             if result.returncode != 0:
                 raise RuntimeImageError("runtime_context_generation_failed")

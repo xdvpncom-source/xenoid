@@ -34,6 +34,14 @@ final class DeviceProfileManager {
             if (!"dev.xenoid.fingerprint/v1".equals(profile.optString("schema", ""))) {
                 throw new IllegalArgumentException("device_profile_schema_invalid");
             }
+            Map<String,Object> releaseMetadata = new LinkedHashMap<>();
+            JSONObject metadataBuild = profile.optJSONObject("build");
+            if (metadataBuild != null) {
+                for (String field : new String[]{"host", "user", "date_utc", "baseband"}) {
+                    if (metadataBuild.has(field)) releaseMetadata.put(field, metadataBuild.opt(field));
+                }
+            }
+            Map<String,String> validatedMetadata = BuildMetadata.properties(releaseMetadata);
             JSONObject battery = profile.optJSONObject("battery");
             validateBatteryProfile(battery);
             Map<String,String> hardwareProfileFields = prepareHardwareProfile(profile);
@@ -129,6 +137,7 @@ final class DeviceProfileManager {
             exactProps.put("ro.bionic.arch", bionicArch);
             exactProps.put("ro.dalvik.vm.isa.arm64", dalvikArm64);
             exactProps.put("ro.dalvik.vm.isa.arm", dalvikArm);
+            exactProps.putAll(validatedMetadata);
             for (Map.Entry<String,String> entry : exactProps.entrySet()) {
                 actions.add(applyField(entry.getKey(), entry.getValue()));
             }
@@ -280,6 +289,12 @@ final class DeviceProfileManager {
     }
 
     private static Map<String,String> prepareHardwareProfile(JSONObject profile) throws Exception {
+        JSONObject build = profile.optJSONObject("build");
+        if (build == null) throw new IllegalArgumentException("build_profile_required");
+        String hardware = requiredString(build, "hardware");
+        if (!"bluejay".equals(hardware) && !"raven".equals(hardware)) {
+            throw new IllegalArgumentException("build_hardware_profile_unsupported");
+        }
         JSONObject cpu = profile.optJSONObject("cpu");
         if (cpu == null) throw new IllegalArgumentException("cpu_profile_required");
         String implementer = requiredString(cpu, "implementer");
@@ -292,6 +307,7 @@ final class DeviceProfileManager {
         }
 
         Map<String,String> fields = new LinkedHashMap<>();
+        fields.put("build_hardware", hardware);
         fields.put("cpu_count", String.valueOf(cores.length()));
         fields.put("cpu_implementer", implementer);
         long[] minimums = new long[8];
@@ -722,15 +738,9 @@ final class DeviceProfileManager {
                     + "mv -f \"$d/hostname.new\" \"$d/hostname\"; "
                     + "setprop net.hostname " + RootHelper.shellQuote(hostname)));
         } else if ("bluetooth_address".equals(field)) {
-            String address = value.trim().toUpperCase(Locale.ROOT);
-            if (!address.matches("[0-9A-F]{2}(:[0-9A-F]{2}){5}")) {
-                throw new IllegalArgumentException("bluetooth_address_invalid");
-            }
+            String address = BluetoothIdentity.normalize(value);
             out.put("value", address);
-            actions.add(RootHelper.exec(
-                    "settings --user 0 put secure bluetooth_address "
-                    + RootHelper.shellQuote(address)
-                    + " && settings --user 0 put secure bluetooth_addr_valid 1"));
+            actions.add(RootHelper.exec(BluetoothIdentity.publishCommand(address)));
         } else if ("boot_id".equals(field)) {
             actions.add(RootHelper.exec("setprop persist.xenoid.boot_id " + RootHelper.shellQuote(value)));
             actions.add(RootHelper.exec("mkdir -p /data/local/tmp/xenoid-profile && printf %s " + RootHelper.shellQuote(value + "\n") + " > /data/local/tmp/xenoid-profile/boot_id"));

@@ -48,7 +48,8 @@ def test_registry_and_metadata() -> None:
     registered = gs.registered_metadata_files()
     v1_path = "data/google-services/mindthegapps-13.0.0-arm64-20231025_200931.json"
     v2_path = "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0.json"
-    assert set(registered) == {v1_path, v2_path}
+    bluejay_path = "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0-bluejay.json"
+    assert set(registered) == {v1_path, v2_path, bluejay_path}
     for relative, pinned_digest in registered.items():
         assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == pinned_digest
 
@@ -84,7 +85,7 @@ def test_registry_and_metadata() -> None:
         "playStoreSeed",
     ]
     assert production.android["setupWizardMode"] == "UNCHANGED"
-    assert gs.registered_releases(selectable_only=True) == (gs.MICROG_PLAY_RELEASE,)
+    assert gs.registered_releases(selectable_only=True) == (gs.MICROG_PLAY_RELEASE, gs.MICROG_BLUEJAY_RELEASE)
     registry = {item["release"]: item for item in gs.registry_public()}
     assert registry[gs.MINDTHEGAPPS_RELEASE]["availability"] == gs.AVAILABILITY_RETIRED_SOURCE
     assert registry[gs.MICROG_PLAY_RELEASE]["availability"] == gs.AVAILABILITY_PRODUCTION

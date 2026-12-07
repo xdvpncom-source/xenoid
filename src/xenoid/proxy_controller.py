@@ -10,7 +10,7 @@ from typing import Any, Iterator, Optional
 
 from .backend import RuntimeManager
 from .config import InstanceContext, InstanceError, InstanceLease, XenoidConfig
-from .daemon_client import PROXY_CHECK_TIMEOUT_SECONDS, DaemonClient, wait_for_proxy_check
+from .daemon_client import PROXY_CHECK_TIMEOUT_SECONDS, DaemonClient, wait_for_proxy_check, proxy_routing_ready, _failure_policy, _failure_policy_digest
 from .operation_lock import instance_operation_lock, operation_lock_is_held
 
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -301,6 +301,12 @@ class ProxyController:
             if status.get("runtimeEpoch") != runtime_epoch:
                 return _failure("runtime_epoch_mismatch")
             report = status.get("report")
+            if status.get("failurePolicy") is not None:
+                host = self._manager_call("proxy_engine_status")
+                if proxy_routing_ready(status, host):
+                    result = dict(status)
+                    result["routingReady"] = True
+                    return result
             if isinstance(report, dict) and report.get("generation") == generation:
                 code = report.get("errorCode")
                 if isinstance(code, str) and code:
@@ -322,6 +328,12 @@ class ProxyController:
                 return _failure("agent_stale")
             time.sleep(min(0.25, remaining))
 
+    def _host_failure_policy(self, host: dict[str, Any]) -> Any:
+        policy = _failure_policy(host.get("failurePolicy"))
+        if policy is not None and host.get("failurePolicyDigest") != _failure_policy_digest(policy):
+            raise InstanceError("routing_policy_invalid", "proxy failure policy digest mismatch")
+        return policy
+
     def _converge(self, mutation: dict[str, Any], *, fresh_check: bool) -> dict[str, Any]:
         if mutation.get("ok") is not True:
             return mutation
@@ -332,6 +344,29 @@ class ProxyController:
         if status.get("ok") is not True or status.get("generation") != generation:
             self._manager_call("proxy_quarantine", generation)
             return _failure(_error_code(status, "daemon_response_invalid"))
+        host = self._manager_call("proxy_failure_policy")
+        if host.get("ok") is not True:
+            return host
+        try:
+            policy = self._host_failure_policy(host)
+        except (InstanceError, ValueError, TypeError):
+            self._manager_call("proxy_quarantine", generation)
+            return _failure("routing_policy_invalid")
+        if status.get("failurePolicy") != policy:
+            exported = self._daemon.proxy_export()
+            source = exported.get("source")
+            if exported.get("ok") is not True or not isinstance(source, dict):
+                return _failure("proxy_state_invalid")
+            guarded = self._quarantine_for_mutation()
+            if guarded.get("ok") is not True:
+                return guarded
+            mutation = self._daemon.proxy_source(source["kind"], source["value"], True,
+                selected_node=source["selectedNode"], udp_allowed=source["udpAllowed"],
+                allow_insecure_http=source["allowInsecureHttp"], ipv6_allowed=source["ipv6Allowed"],
+                failure_policy=policy)
+            if mutation.get("ok") is not True:
+                return mutation
+            return self._converge(mutation, fresh_check=False)
         ensured = self._ensure_agent(status)
         if ensured.get("ok") is not True:
             self._manager_call("proxy_quarantine", generation)
@@ -344,7 +379,7 @@ class ProxyController:
         if not isinstance(runtime_epoch, str) or not runtime_epoch:
             self._manager_call("proxy_quarantine", generation)
             return _failure("agent_stale")
-        if fresh_check:
+        if fresh_check and current.get("failurePolicy") is None:
             check_id = current.get("checkId")
             report = current.get("report")
             probe = current.get("probe")
@@ -385,6 +420,37 @@ class ProxyController:
             self._manager_call("proxy_quarantine", generation)
         return settled
 
+    def begin_diagnostic(self) -> dict[str, Any]:
+        """Allocate one optional check under the owner lock; never wait here."""
+        with self._mutation_scope():
+            status = self._daemon.proxy_status()
+            if status.get("ok") is not True:
+                return status
+            if status.get("enabled") is not True:
+                return _failure("proxy_disabled")
+            if status.get("failurePolicy") is None:
+                return _failure("invalid_request_schema")
+            generation = status.get("generation")
+            runtime_epoch = status.get("runtimeEpoch")
+            if (
+                not isinstance(generation, int) or isinstance(generation, bool)
+                or generation < 0 or not isinstance(runtime_epoch, str)
+                or not runtime_epoch
+            ):
+                return _failure("daemon_response_invalid")
+            check = self._daemon.proxy_check()
+            if check.get("ok") is not True:
+                return check
+            check_id = check.get("checkId")
+            if (
+                check.get("generation") != generation
+                or not isinstance(check_id, int) or isinstance(check_id, bool)
+                or check_id < 1
+            ):
+                return _failure("agent_stale")
+            return {"ok": True, "generation": generation,
+                    "checkId": check_id, "runtimeEpoch": runtime_epoch}
+
     def status(self, *, check: bool = False) -> dict[str, Any]:
         if not check:
             return self._daemon.proxy_status()
@@ -394,10 +460,22 @@ class ProxyController:
                 return status
             if status.get("enabled") is not True:
                 return _failure("proxy_disabled")
-            return self._converge(
-                {"ok": True, "generation": status.get("generation")},
-                fresh_check=True,
-            )
+            if status.get("failurePolicy") is None:
+                return self._converge(
+                    {"ok": True, "generation": status.get("generation")},
+                    fresh_check=True,
+                )
+            check_request = self.begin_diagnostic()
+        if check_request.get("ok") is not True:
+            return check_request
+        # The exact allocated check is diagnostic only. Slow internet must not
+        # retain the lifecycle lock needed by official input and regeneration.
+        return wait_for_proxy_check(
+            self._daemon,
+            expected_check_id=check_request["checkId"],
+            expected_generation=check_request["generation"],
+            expected_runtime_epoch=check_request["runtimeEpoch"],
+        )
 
     def set_source(
         self,
@@ -414,6 +492,14 @@ class ProxyController:
             guarded = self._quarantine_for_mutation()
             if guarded.get("ok") is not True:
                 return guarded
+            host = self._manager_call("proxy_failure_policy")
+            if host.get("ok") is not True:
+                return host
+            try:
+                policy = self._host_failure_policy(host)
+            except (InstanceError, ValueError, TypeError):
+                return _failure("routing_policy_invalid")
+            policy_options = {"failure_policy": policy}
             mutation = self._daemon.proxy_source(
                 kind,
                 value,
@@ -422,6 +508,7 @@ class ProxyController:
                 udp_allowed=udp_allowed,
                 allow_insecure_http=allow_insecure_http,
                 ipv6_allowed=ipv6_allowed,
+                **policy_options,
             )
             if mutation.get("ok") is not True:
                 return mutation

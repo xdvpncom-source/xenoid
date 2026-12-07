@@ -47,6 +47,7 @@ _PHASES = (
     "live_resolved",
     "components_deployed",
     "control_ready",
+    "graphics_ready",
     "identity_converged",
     "location_converged",
     "keybox_converged",
@@ -113,6 +114,7 @@ _JOURNAL_KEYS = frozenset(
         "updatedAt",
     }
 )
+_PROXY_BOOTSTRAP_KEY = "proxyBootstrap"
 _LIVE_RESOLUTION_KEYS = frozenset(
     {"observationSha256", "componentActions", "acceptanceChecks"}
 )
@@ -161,6 +163,7 @@ _PHASE_DEADLINES_SECONDS = {
     "runtime_started": 300.0,
     "seed_runtime_started": 300.0,
     "control_ready": 240.0,
+    "graphics_ready": 240.0,
     "proxy_converged": 300.0,
 }
 
@@ -229,6 +232,31 @@ def _canonical_bytes(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _bootstrap_metadata(value: Any) -> dict[str, Any]:
+    # Metadata validation is deliberately file-independent. Source bytes are
+    # checked by the owning CLI/backend immediately before their import.
+    try:
+        from .proxy_bootstrap import validate_request
+
+        return validate_request(value)
+    except Exception as exc:
+        raise ConvergenceError("proxy_bootstrap_invalid") from exc
+
+
+def _bootstrap_request_from_intent(value: Any) -> dict[str, Any]:
+    try:
+        from .proxy_bootstrap import request_from_intent
+
+        return request_from_intent(value)
+    except Exception as exc:
+        raise ConvergenceError("proxy_bootstrap_invalid") from exc
+
+
+def _require_fresh_bootstrap_plan(plan: "ConvergencePlan") -> None:
+    if plan.runtime_action != "create" or plan.boot_seed_action != "initialize_replace":
+        raise ConvergenceError("proxy_bootstrap_not_fresh")
 
 
 def _freeze(value: Any) -> Any:
@@ -398,6 +426,7 @@ class ConvergencePlan:
     desired_image_input_sha256: str | None = None
     desired_image_boot_input_sha256: str | None = None
     selected_image_record: Mapping[str, Any] | None = None
+    rootfs_graphics_patch_id: str | None = None
     runtime_action: str = "reuse"
     boot_seed_action: str = "none"
     recreate_reasons: tuple[str, ...] = ()
@@ -438,6 +467,7 @@ class ConvergencePlan:
         _validate_action(self.image_action, _IMAGE_ACTIONS)
         _require_sha256(self.desired_image_input_sha256, nullable=True)
         _require_sha256(self.desired_image_boot_input_sha256, nullable=True)
+        _require_sha256(self.rootfs_graphics_patch_id, nullable=True)
         _validate_action(self.runtime_action, _RUNTIME_ACTIONS)
         _validate_action(self.boot_seed_action, _BOOT_SEED_ACTIONS)
         reasons: list[str] = []
@@ -473,7 +503,7 @@ class ConvergencePlan:
         object.__setattr__(self, "plan_digest", calculated)
 
     def _payload(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema": PLAN_SCHEMA,
             "resolution": self.resolution,
             "artifactTargets": list(self.artifact_targets),
@@ -497,6 +527,9 @@ class ConvergencePlan:
             "protectionAction": self.protection_action,
             "acceptanceChecks": list(self.acceptance_checks),
         }
+        if self.rootfs_graphics_patch_id is not None:
+            result["rootfsGraphicsPatchId"] = self.rootfs_graphics_patch_id
+        return result
 
     def to_dict(self) -> dict[str, Any]:
         return self._payload() | {"planDigest": self.plan_digest}
@@ -505,7 +538,9 @@ class ConvergencePlan:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "ConvergencePlan":
-        if not isinstance(raw, Mapping) or set(raw) != _PLAN_KEYS:
+        if not isinstance(raw, Mapping) or set(raw) not in (
+            _PLAN_KEYS, _PLAN_KEYS | {"rootfsGraphicsPatchId"}
+        ):
             raise ConvergenceError("convergence_plan_invalid")
         return cls(
             resolution=raw["resolution"],
@@ -515,6 +550,7 @@ class ConvergencePlan:
             desired_image_input_sha256=raw["desiredImageInputSha256"],
             desired_image_boot_input_sha256=raw["desiredImageBootInputSha256"],
             selected_image_record=raw["selectedImageRecord"],
+            rootfs_graphics_patch_id=raw.get("rootfsGraphicsPatchId"),
             runtime_action=raw["runtimeAction"],
             boot_seed_action=raw["bootSeedAction"],
             recreate_reasons=tuple(raw["recreateReasons"]),
@@ -631,7 +667,9 @@ class ConvergenceJournal:
         return self._validate(raw)
 
     def _validate(self, raw: Any) -> dict[str, Any]:
-        if not isinstance(raw, Mapping) or set(raw) != _JOURNAL_KEYS:
+        if not isinstance(raw, Mapping) or set(raw) not in (
+            _JOURNAL_KEYS, _JOURNAL_KEYS | {_PROXY_BOOTSTRAP_KEY}
+        ):
             raise ConvergenceError("convergence_state_invalid")
         if raw.get("schema") != JOURNAL_SCHEMA:
             raise ConvergenceError("convergence_state_invalid")
@@ -715,6 +753,25 @@ class ConvergenceJournal:
         clean["bootSeedTarget"] = boot_seed
         clean["liveResolution"] = live_resolution
         clean["completed"] = list(completed)
+        if _PROXY_BOOTSTRAP_KEY in raw:
+            try:
+                from .proxy_bootstrap import validate_intent
+
+                intent = validate_intent(raw[_PROXY_BOOTSTRAP_KEY])
+            except Exception as exc:
+                raise ConvergenceError("proxy_bootstrap_invalid") from exc
+            _require_fresh_bootstrap_plan(plan)
+            if (
+                regeneration_id is not None or old_container is not None or boot_seed is None
+                or intent["instanceId"] != instance_id
+                or intent["dataUuid"] != boot_seed["dataUuid"]
+                or intent["phase"] == "pending"
+                and _PHASE_INDEX[phase] >= _PHASE_INDEX["proxy_converged"]
+                or intent["phase"] == "applied"
+                and (proxy_generation is None or proxy_generation < intent["appliedGeneration"])
+            ):
+                raise ConvergenceError("proxy_bootstrap_state_conflict")
+            clean[_PROXY_BOOTSTRAP_KEY] = intent
         return clean
 
     def _validate_boot_seed(self, raw: Any) -> dict[str, str] | None:
@@ -769,6 +826,7 @@ class ConvergenceJournal:
         regeneration_transaction_id: str | None = None,
         observation: Mapping[str, Any] | None = None,
         boot_seed_target: Mapping[str, Any] | None = None,
+        proxy_bootstrap: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.load() is not None:
             raise ConvergenceError("convergence_state_conflict")
@@ -850,6 +908,61 @@ class ConvergenceJournal:
             "createdAt": created,
             "updatedAt": created,
         }
+        if proxy_bootstrap is not None:
+            _require_fresh_bootstrap_plan(plan)
+            if (
+                regeneration_transaction_id is not None or old_container is not None
+                or runtime.get("state") != "absent" or boot_seed_target is None
+            ):
+                raise ConvergenceError("proxy_bootstrap_not_fresh")
+            request = _bootstrap_metadata(proxy_bootstrap)
+            if request["instanceId"] != self.instance_id:
+                raise ConvergenceError("proxy_bootstrap_state_conflict")
+            try:
+                from .proxy_bootstrap import bind_request
+
+                state[_PROXY_BOOTSTRAP_KEY] = bind_request(request, boot_seed_target["dataUuid"])
+            except Exception as exc:
+                raise ConvergenceError("proxy_bootstrap_invalid") from exc
+        clean = self._validate(state)
+        self._write(clean)
+        return clean
+
+    def checkpoint_proxy_bootstrap(self, generation: int) -> dict[str, Any]:
+        """Record only an authenticated matching source commit, not readiness."""
+        state = self.load()
+        if state is None or type(generation) is not int or not 0 <= generation < 2**63:
+            raise ConvergenceError("proxy_bootstrap_state_conflict")
+        intent = state.get(_PROXY_BOOTSTRAP_KEY)
+        if not isinstance(intent, Mapping) or intent.get("phase") != "pending":
+            raise ConvergenceError("proxy_bootstrap_state_conflict")
+        current = state.get("proxyGeneration")
+        if current is not None and generation < current:
+            raise ConvergenceError("proxy_bootstrap_state_conflict")
+        if current == generation and state.get("proxyEnabled") is intent["enabled"]:
+            return state
+        state.update(proxyGeneration=generation, proxyEnabled=intent["enabled"], updatedAt=_now_timestamp())
+        clean = self._validate(state)
+        self._write(clean)
+        return clean
+
+    def apply_proxy_bootstrap(self, generation: int) -> dict[str, Any]:
+        """The backend calls this only after its structural routing proof."""
+        state = self.load()
+        if state is None or type(generation) is not int or not 0 <= generation < 2**63:
+            raise ConvergenceError("proxy_bootstrap_state_conflict")
+        intent = state.get(_PROXY_BOOTSTRAP_KEY)
+        if not isinstance(intent, Mapping):
+            raise ConvergenceError("proxy_bootstrap_state_conflict")
+        if intent["phase"] == "applied":
+            if intent["appliedGeneration"] != generation:
+                raise ConvergenceError("proxy_bootstrap_state_conflict")
+            return state
+        current = state.get("proxyGeneration")
+        if current is not None and generation < current:
+            raise ConvergenceError("proxy_bootstrap_state_conflict")
+        state[_PROXY_BOOTSTRAP_KEY] = dict(intent, phase="applied", appliedGeneration=generation)
+        state.update(proxyGeneration=generation, proxyEnabled=intent["enabled"], updatedAt=_now_timestamp())
         clean = self._validate(state)
         self._write(clean)
         return clean
@@ -1032,6 +1145,8 @@ class ConvergencePlanner:
         selected_record = observation.get("selectedImageRecord")
         if selected_record is not None:
             selected_record = _sanitize_selected_image_record(selected_record)
+        patch_id = observation.get("rootfsGraphicsPatchId")
+        _require_sha256(patch_id, nullable=True)
 
         recreate_reasons: list[str] = []
         runtime_input_mismatch = False
@@ -1061,6 +1176,15 @@ class ConvergencePlanner:
             current_boot = runtime.get("imageBootInputSha256")
             if current_boot is not None:
                 _require_sha256(current_boot)
+            if patch_id is not None and resolution == "complete" and (
+                current_boot != desired_boot
+                or not isinstance(selected_record, Mapping)
+                or selected_record.get("imageId") != runtime.get("imageId")
+                or selected_record.get("inputSha256") != current_input
+                or selected_record.get("bootInputSha256") != current_boot
+                or runtime.get("rootfsGraphicsImageCompatible") is not True
+            ):
+                raise ConvergenceError("graphics_patch_base_inputs_changed")
             if desired_boot is not None and current_boot is not None and desired_boot != current_boot:
                 recreate_reasons.append("runtime_boot_image_mismatch")
             if recreate_reasons:
@@ -1069,6 +1193,9 @@ class ConvergencePlanner:
                 runtime_action = "start"
             else:
                 runtime_action = "reuse"
+            if patch_id is not None and runtime.get("rootfsGraphicsPatchMatches") is not True:
+                recreate_reasons.append("rootfs_graphics_patch_required")
+                runtime_action = "recreate"
 
         daemon_state, _ = _component_state(components, "daemon")
         if daemon_state == "incompatible":
@@ -1085,7 +1212,26 @@ class ConvergencePlanner:
             daemon_action = "inspect"
         else:
             raise ConvergenceError("convergence_observation_invalid")
-        if runtime_input_mismatch and runtime_state == "stopped":
+        # The boot digest replaces only the compatible daemon APK bytes with
+        # its verified seed contract. That same compatibility must survive a
+        # cold start: deploy/verify the daemon after starting the owned runtime,
+        # rather than replace a data-bearing container for an APK-only drift.
+        cold_boot_compatible = (
+            runtime_state == "stopped"
+            and desired_boot is not None
+            and current_boot is not None
+            and desired_boot == current_boot
+            and (not recreate_reasons or patch_id is not None
+                 and runtime.get("rootfsGraphicsImageCompatible") is True
+                 and set(recreate_reasons) <= {"runtime_create_spec_mismatch", "rootfs_graphics_patch_required"})
+            and all(runtime.get(flag) is True for flag in (
+                "ownershipValid", "integrationIdentityValid", "storageValid",
+                "networkMatches", "volumeMatches",
+            ))
+            and (runtime.get("createSpecMatches") is True or patch_id is not None
+                 and runtime.get("rootfsGraphicsImageCompatible") is True)
+        )
+        if runtime_input_mismatch and runtime_state == "stopped" and not cold_boot_compatible:
             recreate_reasons.append("runtime_image_input_mismatch")
             runtime_action = "recreate"
 
@@ -1173,6 +1319,16 @@ class ConvergencePlanner:
                 recreate_reasons.append("location_pending_recreate")
 
         location_host = location_component.get("host")
+        if (
+            runtime_action in {"create", "recreate"}
+            and location_action == "reuse"
+            and isinstance(location_host, Mapping)
+            and isinstance(location_host.get("active"), Mapping)
+        ):
+            # An active profile can be reused, but its verification epoch is
+            # bound to the old container ID. Verify it on the replacement via
+            # the existing location owner; do not generate a new SIM profile.
+            location_action = "converge"
         location_pending = (
             location_host.get("pending")
             if isinstance(location_host, Mapping)
@@ -1194,6 +1350,10 @@ class ConvergencePlanner:
             if runtime_action in {"create", "recreate"} or boot_seed_action == "initialize_replace"
             else "reuse-selected"
         )
+        if patch_id is not None and runtime_state != "absent" and resolution == "complete":
+            # The selected image was matched above. Graphics are installed in
+            # the existing rootfs, so this replacement must reuse that image.
+            image_action = "reuse-selected"
         if resolution == "complete" and (
             desired_input is None or desired_boot is None
         ):
@@ -1267,6 +1427,7 @@ class ConvergencePlanner:
             desired_image_input_sha256=desired_input,
             desired_image_boot_input_sha256=desired_boot,
             selected_image_record=selected_record,
+            rootfs_graphics_patch_id=patch_id,
             runtime_action=runtime_action,
             boot_seed_action=boot_seed_action,
             recreate_reasons=tuple(recreate_reasons),
@@ -1309,6 +1470,8 @@ class ConvergencePlanner:
             _require_sha256(desired_input)
         if desired_boot is not None:
             _require_sha256(desired_boot)
+        patch_id = observation.get("rootfsGraphicsPatchId")
+        _require_sha256(patch_id, nullable=True)
         return _digest(
             {
                 "artifactTargets": list(artifact_targets),
@@ -1318,6 +1481,7 @@ class ConvergencePlanner:
                 ],
                 "desiredImageInputSha256": desired_input,
                 "desiredImageBootInputSha256": desired_boot,
+                **({"rootfsGraphicsPatchId": patch_id} if patch_id is not None else {}),
             }
         )
 
@@ -1439,7 +1603,8 @@ class ConvergenceExecutor:
             if project_root is not None:
                 from .artifacts import ArtifactBuilder
 
-                artifact_builder = ArtifactBuilder(Path(project_root))
+                from .graphics import renderer_environment
+                artifact_builder = ArtifactBuilder(Path(project_root), environment=renderer_environment(getattr(manager, "cfg", None)))
         self.live_acceptance = live_acceptance
         self.artifact_builder = artifact_builder
         self.planner = ConvergencePlanner(manager, artifact_builder=artifact_builder)
@@ -1453,6 +1618,7 @@ class ConvergenceExecutor:
         dry_run: bool = False,
         regeneration_capability: Any = None,
         retain_accepted_journal: bool = False,
+        proxy_bootstrap: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         reporter = _Progress(progress)
         self._retain_accepted_journal = bool(retain_accepted_journal)
@@ -1480,6 +1646,7 @@ class ConvergenceExecutor:
                     skip_build=skip_build,
                     dry_run=dry_run,
                     regeneration_capability=regeneration_capability,
+                    proxy_bootstrap=proxy_bootstrap,
                     deadline=deadline,
                     result_context=result_context,
                     initial_phase=initial_phase,
@@ -1513,6 +1680,7 @@ class ConvergenceExecutor:
         skip_build: bool,
         dry_run: bool,
         regeneration_capability: Any,
+        proxy_bootstrap: Mapping[str, Any] | None,
         deadline: float | None,
         result_context: dict[str, Any],
         initial_phase: str,
@@ -1520,9 +1688,33 @@ class ConvergenceExecutor:
     ) -> dict[str, Any]:
         self._check_deadline(deadline, initial_phase)
         retained = self.journal.load()
+        bootstrap_request = None if proxy_bootstrap is None else _bootstrap_metadata(proxy_bootstrap)
+        if bootstrap_request is not None:
+            if bootstrap_request["instanceId"] != self.journal.instance_id:
+                raise ConvergenceError("proxy_bootstrap_state_conflict")
+            if retained is not None:
+                intent = retained.get(_PROXY_BOOTSTRAP_KEY)
+                if intent is None or _bootstrap_request_from_intent(intent) != bootstrap_request:
+                    raise ConvergenceError("proxy_bootstrap_state_conflict")
         resumed = retained is not None
         result_context["resumed"] = resumed
         with reporter.heartbeat(initial_phase, command_started, initial_phase):
+            if not dry_run:
+                if retained is not None:
+                    self._validate_regeneration_capability(retained, regeneration_capability)
+                else:
+                    _regeneration_transaction_id(regeneration_capability)
+                recover_graphics = getattr(self.manager, "resume_rootfs_graphics_patch", None)
+                if callable(recover_graphics):
+                    recovered = _call_supported(
+                        recover_graphics, journal_state=retained,
+                        regeneration_capability=regeneration_capability,
+                    )
+                    if not isinstance(recovered, Mapping) or recovered.get("ok") is not True:
+                        raise ConvergenceError(
+                            _safe_code(recovered.get("error") if isinstance(recovered, Mapping) else None,
+                                       "graphics_patch_recovery_failed"), phase=initial_phase,
+                        )
             current_observation = self._observe(skip_build=skip_build)
             if retained is not None and dry_run:
                 # Dry-run is strictly read-only: validate the retained journal
@@ -1536,10 +1728,15 @@ class ConvergenceExecutor:
                     retained,
                     current_observation,
                 )
+                retained = self._recover_proxy_bootstrap_checkpoint(retained, current_observation)
                 try:
                     self._validate_resume_state(retained, current_observation)
                 except ConvergenceError as exc:
                     if exc.code != "convergence_inputs_changed":
+                        raise
+                    if retained.get(_PROXY_BOOTSTRAP_KEY) is not None:
+                        # A bootstrap target/source is a fixed first-create
+                        # transaction, never silently discard it on replanning.
                         raise
                     # Engine-host or build inputs changed after the journal was
                     # recorded (kernel upgrade, protection source edit, module
@@ -1561,6 +1758,11 @@ class ConvergenceExecutor:
                 selected_plan = ConvergencePlan.from_dict(plan)
             else:
                 raise ConvergenceError("convergence_plan_invalid", phase=initial_phase)
+            if bootstrap_request is not None and retained is None:
+                _require_fresh_bootstrap_plan(selected_plan)
+                runtime = current_observation.get("runtime")
+                if not isinstance(runtime, Mapping) or runtime.get("state") != "absent":
+                    raise ConvergenceError("proxy_bootstrap_not_fresh")
         result_context["plan"] = selected_plan.to_dict()
         result_context["initialPlanDigest"] = selected_plan.plan_digest
         result_context["before"] = _observation_identity(current_observation)
@@ -1606,6 +1808,7 @@ class ConvergenceExecutor:
             reporter=reporter,
             deadline=deadline,
             regeneration_capability=regeneration_capability,
+            proxy_bootstrap=bootstrap_request,
         )
         result_context["after"] = _observation_identity(accepted_observation)
 
@@ -1688,6 +1891,7 @@ class ConvergenceExecutor:
         reporter: _Progress,
         deadline: float | None,
         regeneration_capability: Any,
+        proxy_bootstrap: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         journal_state = dict(retained) if retained is not None else None
         if journal_state is not None and journal_state["planDigest"] != plan.plan_digest:
@@ -1718,10 +1922,12 @@ class ConvergenceExecutor:
                 regeneration_transaction_id=regeneration_id,
                 observation=initial_observation,
                 boot_seed_target=boot_seed_target,
+                proxy_bootstrap=proxy_bootstrap,
             )
         elif journal_state is not None:
             self._validate_regeneration_capability(journal_state, regeneration_capability)
         completed = set(journal_state["completed"]) if journal_state else set()
+        runtime_started_again = False
 
         if journal_state is not None and "quarantined" not in completed:
             required = bool(journal_state["proxyQuarantineRequired"])
@@ -1816,6 +2022,10 @@ class ConvergenceExecutor:
                     boot_seed_target=journal_state["bootSeedTarget"],
                     expected_data_uuid=journal_state["observedDataUuid"],
                     operation_id=journal_state["operationId"],
+                    expected_seed_container_id=journal_state["seedContainerId"],
+                    record_seed_container=lambda container_id: self.journal.bind_runtime_id(
+                        "seedContainerId", container_id
+                    ),
                 )
                 container_id = _result_container_id(result)
                 journal_state = self.journal.advance(
@@ -1995,9 +2205,14 @@ class ConvergenceExecutor:
                     ),
                     wait=True,
                 )
+                runtime_started_again = True
                 if journal_state is not None:
-                    journal_state = self.journal.advance("runtime_started")
-                    completed.add("runtime_started")
+                    # A later retained phase records the original start, not
+                    # the current runtime epoch. Re-establish the owned runtime
+                    # without rewinding its fixed operation journal.
+                    if _PHASE_INDEX[journal_state["phase"]] < _PHASE_INDEX["runtime_started"]:
+                        journal_state = self.journal.advance("runtime_started")
+                        completed.add("runtime_started")
                     self._verify_after_phase(journal_state, skip_build=True)
 
         final_actions = _plan_component_actions(plan)
@@ -2027,6 +2242,13 @@ class ConvergenceExecutor:
                     self._verify_after_phase(journal_state, skip_build=True)
 
         _ensure_resolved_actions(final_actions)
+        if (
+            journal_state is not None
+            and (journal_state.get(_PROXY_BOOTSTRAP_KEY) or {}).get("phase") == "pending"
+        ):
+            # A disabled/unconfigured proxy in the pre-create observation must
+            # not turn the explicitly requested first import into a reuse.
+            final_actions = dict(final_actions, proxy="reconcile")
         final_container_id = (
             _expected_runtime_id(journal_state)
             if journal_state is not None
@@ -2056,25 +2278,59 @@ class ConvergenceExecutor:
             or final_actions["daemon"] in {"install", "reconcile"}
             or deploy_required
         )
-        if control_required and (journal_state is None or "control_ready" not in completed):
+        control_plane = initial_observation.get("controlPlane")
+        control_stale = runtime_started_again or (
+            plan.runtime_action in {"start", "restart"}
+            and isinstance(control_plane, Mapping)
+            and control_plane.get("ready") is False
+        )
+        if control_required and (journal_state is None or "control_ready" not in completed or control_stale):
             self._phase_call(
                 "control_ready", "reconcile_control_plane", reporter, deadline
             )
             if journal_state is not None:
-                journal_state = self.journal.advance("control_ready")
-                completed.add("control_ready")
+                if _PHASE_INDEX[journal_state["phase"]] < _PHASE_INDEX["control_ready"]:
+                    journal_state = self.journal.advance("control_ready")
+                    completed.add("control_ready")
                 self._verify_after_phase(journal_state, skip_build=True)
 
-        journal_state = self._component_phase(
-            "identity_converged",
-            "reconcile_identity",
-            final_actions["identity"],
-            {"action": final_actions["identity"], "regeneration_capability": regeneration_capability},
-            journal_state,
-            completed,
-            reporter,
-            deadline,
-        )
+        # Old fixed-target regeneration plans intentionally lack these new
+        # components. Finish them unchanged; ordinary up then applies graphics.
+        graphics_required = "glesRenderer" in deploy_mapping
+        graphics_current = (initial_observation.get("components") or {}).get("graphics") or {}
+        if graphics_required and (journal_state is None or "graphics_ready" not in completed or graphics_current.get("ok") is not True):
+            self._phase_call(
+                "graphics_ready", "reconcile_graphics", reporter, deadline,
+                artifact_records=[_thaw(record) for record in plan.artifact_records],
+                expected_container_id=final_container_id,
+            )
+            if journal_state is not None and _PHASE_INDEX[journal_state["phase"]] < _PHASE_INDEX["graphics_ready"]:
+                journal_state = self.journal.advance("graphics_ready")
+                completed.add("graphics_ready")
+                self._verify_after_phase(journal_state, skip_build=True)
+
+        if (
+            runtime_started_again
+            and journal_state is not None
+            and "identity_converged" in completed
+            and final_actions["identity"] == "converge"
+            and regeneration_capability is None
+        ):
+            # Completed identity proved the earlier Android runtime, not the
+            # property area after this real same-container restart. Replay its
+            # existing target without rewinding the retained later phase.
+            self._replay_completed_identity(journal_state, reporter, deadline)
+        else:
+            journal_state = self._component_phase(
+                "identity_converged",
+                "reconcile_identity",
+                final_actions["identity"],
+                {"action": final_actions["identity"], "regeneration_capability": regeneration_capability},
+                journal_state,
+                completed,
+                reporter,
+                deadline,
+            )
         journal_state = self._component_phase(
             "location_converged",
             "reconcile_location",
@@ -2123,16 +2379,27 @@ class ConvergenceExecutor:
             reporter,
             deadline,
         )
-        journal_state = self._component_phase(
-            "proxy_converged",
-            "reconcile_proxy_desired",
-            final_actions["proxy"],
-            {},
-            journal_state,
-            completed,
-            reporter,
-            deadline,
-        )
+        if (
+            runtime_started_again
+            and journal_state is not None
+            and "proxy_converged" in completed
+            and final_actions["proxy"] in {"reconcile", "recovery"}
+            and regeneration_capability is None
+        ):
+            # A completed proxy phase belongs to the previous runtime epoch.
+            # Reconcile the same saved desired target without rewinding it.
+            self._replay_completed_proxy(journal_state, reporter, deadline)
+        else:
+            journal_state = self._component_phase(
+                "proxy_converged",
+                "reconcile_proxy_desired",
+                final_actions["proxy"],
+                {},
+                journal_state,
+                completed,
+                reporter,
+                deadline,
+            )
         journal_state = self._component_phase(
             "protection_converged",
             "reconcile_protection",
@@ -2183,6 +2450,236 @@ class ConvergenceExecutor:
             return accepted_observation
         return self._observe(skip_build=True)
 
+    def _replay_completed_identity(
+        self,
+        journal_state: Mapping[str, Any],
+        reporter: _Progress,
+        deadline: float | None,
+    ) -> None:
+        self._check_deadline(deadline, "identity_converged")
+        timeout_scope = (
+            command_timeout(max(0.001, deadline - time.monotonic()))
+            if deadline is not None
+            else contextlib.nullcontext()
+        )
+        with timeout_scope:
+            from functools import wraps
+            from .device_identity import DeviceIdentityStore, IdentityError, container_epoch
+
+            store = DeviceIdentityStore(self.manager.context)
+            try:
+                existing = store.load()
+            except IdentityError as error:
+                raise ConvergenceError("convergence_existing_identity_required", phase="identity_converged") from error
+            container_id = _expected_runtime_id(journal_state)
+            if (
+                not isinstance(existing, Mapping)
+                or existing.get("pending") is not None
+                or existing.get("pendingStable") is not None
+                or not isinstance(existing.get("active"), Mapping)
+                or existing["active"].get("phase") != "applied"
+                or existing["active"].get("containerEpoch") != container_epoch(container_id)
+                or self.manager.location_runtime_container_id() != container_id
+            ):
+                raise ConvergenceError("convergence_existing_identity_required", phase="identity_converged")
+            existing_bytes = _canonical_bytes(existing)
+
+            def existing_drm() -> str:
+                self._check_deadline(deadline, "identity_converged")
+                timeout = min(10.0, max(0.001, deadline - time.monotonic())) if deadline is not None else 10.0
+                observed = self.manager.docker_exec(
+                    ["sh", "-c", "cat /data/local/tmp/xenoid-profile/drm_device_unique_id 2>/dev/null || true"],
+                    timeout=timeout,
+                )
+                self._check_deadline(deadline, "identity_converged")
+                value = str(observed.get("stdout") or "").strip() if isinstance(observed, Mapping) else ""
+                if not isinstance(observed, Mapping) or observed.get("ok") is not True or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+                    raise ConvergenceError("convergence_existing_drm_required", phase="identity_converged")
+                return value
+
+            hostname_read = ["sh", "-c", "set -eu; p=/data/local/tmp/xenoid-profile/hostname; "
+                "[ -f \"$p\" ]; [ ! -L \"$p\" ]; "
+                "stat -c '%u %g %a %h' \"$p\"; cat \"$p\""]
+
+            def existing_hostname() -> str:
+                self._check_deadline(deadline, "identity_converged")
+                timeout = min(10.0, max(0.001, deadline - time.monotonic())) if deadline is not None else 10.0
+                observed = self.manager.docker_exec(hostname_read, timeout=timeout)
+                self._check_deadline(deadline, "identity_converged")
+                lines = str(observed.get("stdout") or "").splitlines() if isinstance(observed, Mapping) and observed.get("ok") is True else []
+                if len(lines) != 2 or lines[0] != "0 0 600 1" or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", lines[1]) is None:
+                    raise ConvergenceError("convergence_existing_hostname_required", phase="identity_converged")
+                return lines[1]
+
+            hostname = existing_hostname()
+            drm = existing_drm()
+            original_exec = self.manager.docker_exec
+            had_local_exec = "docker_exec" in getattr(self.manager, "__dict__", {})
+            drm_read = ["sh", "-c", "cat /data/local/tmp/xenoid-profile/drm_device_unique_id 2>/dev/null || true"]
+
+            @wraps(original_exec)
+            def existing_only_exec(command: Any, *args: Any, **kwargs: Any) -> Any:
+                result = original_exec(command, *args, **kwargs)
+                if command == drm_read and (
+                    not isinstance(result, Mapping)
+                    or result.get("ok") is not True
+                    or str(result.get("stdout") or "").strip() != drm
+                ):
+                    # Reject the real failed/changed inner read before the original
+                    # ensure_drm_identity can enter its new-token fallback.
+                    raise ConvergenceError("convergence_existing_drm_required", phase="identity_converged")
+                if command == hostname_read and (
+                    not isinstance(result, Mapping)
+                    or result.get("ok") is not True
+                    or str(result.get("stdout") or "").splitlines() != ["0 0 600 1", hostname]
+                ):
+                    raise ConvergenceError("convergence_existing_hostname_required", phase="identity_converged")
+                return result
+
+            self.manager.docker_exec = existing_only_exec
+            try:
+                self._phase_call(
+                    "identity_converged", "reconcile_identity", reporter, deadline,
+                    action="converge", regeneration_capability=None,
+                )
+            finally:
+                if had_local_exec:
+                    self.manager.docker_exec = original_exec
+                else:
+                    del self.manager.docker_exec
+            if _canonical_bytes(store.load()) != existing_bytes or existing_drm() != drm or existing_hostname() != hostname:
+                raise ConvergenceError("convergence_existing_identity_changed", phase="identity_converged")
+            # The original final live acceptance still checks the full profile.
+            # Do not advance identity_converged behind a retained proxy/later phase.
+            self._verify_after_phase(journal_state, skip_build=True)
+            self._check_deadline(deadline, "identity_converged")
+
+    def _replay_completed_proxy(
+        self,
+        journal_state: Mapping[str, Any],
+        reporter: _Progress,
+        deadline: float | None,
+    ) -> None:
+        phase = "proxy_converged"
+        deadline = _shorter_deadline(deadline, _PHASE_DEADLINES_SECONDS.get(phase))
+        self._check_deadline(deadline, phase)
+        generation = journal_state.get("proxyGeneration")
+        enabled = journal_state.get("proxyEnabled")
+        if (
+            type(generation) is not int or generation < 0
+            or not isinstance(enabled, bool)
+            or journal_state.get(_PROXY_BOOTSTRAP_KEY) is not None
+            or getattr(self.manager, "_pending_proxy_restore", None) is not None
+        ):
+            raise ConvergenceError("convergence_existing_proxy_required", phase=phase)
+        original_factory = self.manager.daemon_client
+        manager_attributes = vars(self.manager)
+        factory_was_local = "daemon_client" in manager_attributes
+        factory_local_value = manager_attributes.get("daemon_client")
+        factory_installed = False
+        unbound_default = False
+        protected_clients: dict[int, tuple[Any, list[tuple[str, bool, Any]]]] = {}
+
+        def forbidden_desired_mutation(*args: Any, **kwargs: Any) -> None:
+            raise ConvergenceError("convergence_existing_proxy_mutation_forbidden", phase=phase)
+
+        def protect_client(client: Any) -> Any:
+            if id(client) not in protected_clients:
+                descriptors: list[tuple[str, bool, Any]] = []
+                protected_clients[id(client)] = (client, descriptors)
+            descriptors = protected_clients[id(client)][1]
+            attributes = vars(client)
+            names = ("proxy_source", "proxy_enabled", "proxy_clear", "proxy_select")
+            if unbound_default:
+                # The stock empty disabled target has no persistent instance
+                # binding. Its off reconciliation must not bootstrap one.
+                names += ("proxy_agent_bootstrap",)
+            for name in names:
+                if any(saved[0] == name for saved in descriptors):
+                    continue
+                if not callable(getattr(client, name, None)):
+                    raise ConvergenceError("convergence_manager_capability_missing", phase=phase)
+                local = name in attributes
+                value = attributes.get(name)
+                setattr(client, name, forbidden_desired_mutation)
+                descriptors.append((name, local, value))
+            return client
+
+        def existing_client(*args: Any, **kwargs: Any) -> Any:
+            self._check_deadline(deadline, phase)
+            client = original_factory(*args, **kwargs)
+            self._check_deadline(deadline, phase)
+            return protect_client(client)
+
+        def desired_target() -> bytes:
+            nonlocal unbound_default
+            client = existing_client()
+            status = client.proxy_status()
+            self._check_deadline(deadline, phase)
+            if (
+                not isinstance(status, Mapping) or status.get("ok") is not True
+                or status.get("stateReadable") is not True
+                or type(status.get("generation")) is not int
+                or status.get("generation") != generation or status.get("enabled") is not enabled
+                or not isinstance(status.get("configured"), bool)
+                or not (
+                    status.get("instanceId") == self.manager.context.instance_id
+                    or status.get("instanceId") == "" and generation == 0
+                    and enabled is False and status["configured"] is False
+                )
+            ):
+                raise ConvergenceError("convergence_existing_proxy_required", phase=phase)
+            exported = client.proxy_export()
+            self._check_deadline(deadline, phase)
+            if (
+                not isinstance(exported, Mapping) or exported.get("ok") is not True
+                or exported.get("instanceId") != status["instanceId"]
+                or type(exported.get("generation")) is not int
+                or exported.get("generation") != generation or exported.get("enabled") is not enabled
+                or status["configured"] is not (exported.get("source") is not None)
+            ):
+                raise ConvergenceError("convergence_existing_proxy_required", phase=phase)
+            if status["instanceId"] == "":
+                unbound_default = True
+                for client, _descriptors in list(protected_clients.values()):
+                    protect_client(client)
+            return _canonical_bytes({
+                "instanceId": exported["instanceId"], "generation": generation,
+                "enabled": enabled, "configured": status["configured"], "source": exported.get("source"),
+            })
+
+        timeout_scope = (
+            command_timeout(max(0.001, deadline - time.monotonic()))
+            if deadline is not None else contextlib.nullcontext()
+        )
+        try:
+            with timeout_scope:
+                self.manager.daemon_client = existing_client
+                factory_installed = True
+                before = desired_target()
+                result = self._phase_call(phase, "reconcile_proxy_desired", reporter, deadline)
+                if (
+                    type(result.get("generation")) is not int
+                    or result.get("generation") != generation or result.get("enabled") is not enabled
+                    or desired_target() != before
+                    or getattr(self.manager, "_pending_proxy_restore", None) is not None
+                ):
+                    raise ConvergenceError("convergence_existing_proxy_changed", phase=phase)
+                self._verify_after_phase(journal_state, skip_build=True)
+                self._check_deadline(deadline, phase)
+        finally:
+            if factory_installed:
+                if factory_was_local:
+                    self.manager.daemon_client = factory_local_value
+                else:
+                    del self.manager.daemon_client
+            for client, descriptors in protected_clients.values():
+                for name, local, value in reversed(descriptors):
+                    if local:
+                        setattr(client, name, value)
+                    else:
+                        delattr(client, name)
+
     def _component_phase(
         self,
         phase: str,
@@ -2204,6 +2701,13 @@ class ConvergenceExecutor:
             phase, method, reporter, deadline, **dict(kwargs)
         )
         if journal_state is not None:
+            if phase == "proxy_converged" and journal_state.get(_PROXY_BOOTSTRAP_KEY) is not None:
+                checkpoint = self.journal.load()
+                if (
+                    checkpoint is None
+                    or (checkpoint.get(_PROXY_BOOTSTRAP_KEY) or {}).get("phase") != "applied"
+                ):
+                    raise ConvergenceError("proxy_bootstrap_not_applied", phase=phase)
             updates: dict[str, Any] = {}
             if phase == "proxy_converged":
                 generation = result.get("generation")
@@ -2467,6 +2971,43 @@ class ConvergenceExecutor:
     ) -> None:
         observation = self._observe(skip_build=skip_build)
         self._validate_resume_state(journal_state, observation, allow_absent=allow_absent)
+
+    def _recover_proxy_bootstrap_checkpoint(
+        self,
+        state: Mapping[str, Any],
+        observation: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        intent = state.get(_PROXY_BOOTSTRAP_KEY)
+        components = observation.get("components")
+        proxy = components.get("proxy") if isinstance(components, Mapping) else None
+        generation = proxy.get("generation") if isinstance(proxy, Mapping) else None
+        if (
+            not isinstance(intent, Mapping) or intent.get("phase") != "pending"
+            or type(generation) is not int or generation < 0
+            or generation == state.get("proxyGeneration")
+        ):
+            return dict(state)
+        recover = getattr(self.manager, "recover_proxy_bootstrap_checkpoint", None)
+        if not callable(recover):
+            raise ConvergenceError("proxy_bootstrap_checkpoint_unverified")
+        # The backend proves the existing authenticated source commit against
+        # UUID/data/CID/image/lease/source/flags/policy. It must not import,
+        # release routes or claim readiness here; ordinary guards still run.
+        try:
+            result = _call_supported(recover, journal_state=dict(state), observation=observation)
+        except Exception as exc:
+            raise ConvergenceError("proxy_bootstrap_checkpoint_unverified") from exc
+        updated = self.journal.load()
+        if (
+            not isinstance(result, Mapping) or result.get("ok") is not True
+            or result.get("recovered") is not True or updated is None
+            or updated.get("operationId") != state.get("operationId")
+            or updated.get(_PROXY_BOOTSTRAP_KEY) != dict(intent)
+            or updated.get("proxyGeneration") != generation
+            or updated.get("proxyEnabled") is not intent["enabled"]
+        ):
+            raise ConvergenceError("proxy_bootstrap_checkpoint_unverified")
+        return updated
 
     def _validate_resume_state(
         self,
@@ -3084,6 +3625,8 @@ def _input_identity_digest(plan: ConvergencePlan) -> str:
             "artifactRecords": [_thaw(record) for record in plan.artifact_records],
             "desiredImageInputSha256": plan.desired_image_input_sha256,
             "desiredImageBootInputSha256": plan.desired_image_boot_input_sha256,
+            **({"rootfsGraphicsPatchId": plan.rootfs_graphics_patch_id}
+               if plan.rootfs_graphics_patch_id is not None else {}),
         }
     )
 

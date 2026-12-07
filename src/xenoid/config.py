@@ -340,6 +340,9 @@ class XenoidConfig:
     image: str = DEFAULT_IMAGE
     android_adb_port: int = DEFAULT_ANDROID_ADB_PORT
     extra_docker_args: list[str] = field(default_factory=list)
+    cold_profile: Optional[dict[str, Any]] = None
+    # Runtime-only reported GL renderer label; never part of boot/profile identity.
+    graphics_renderer: Optional[str] = "Mali-G78"
     runtime_image_tag: str = DEFAULT_RUNTIME_TAG
     auto_build_runtime_image: bool = True
     docker_context: str = ""
@@ -348,6 +351,16 @@ class XenoidConfig:
     network_dns_servers: list[str] = field(
         default_factory=lambda: ["1.1.1.1", "8.8.8.8"]
     )
+
+
+def config_dict(cfg: XenoidConfig) -> dict[str, Any]:
+    """Preserve the legacy serialized contract when no profile is selected."""
+    value = asdict(cfg)
+    if value.get("cold_profile") is None:
+        value.pop("cold_profile", None)
+    if value.get("graphics_renderer") == "Mali-G78":
+        value.pop("graphics_renderer", None)
+    return value
 
 
 def new_instance_config(
@@ -359,7 +372,8 @@ def new_instance_config(
         "instance_name": validate_instance_name(instance_name),
         "instance_id": _validated_uuid(instance_id),
     }
-    values.update({key: value for key, value in (overrides or {}).items() if value is not None})
+    values.update({key: value for key, value in (overrides or {}).items()
+                   if value is not None or key == "graphics_renderer"})
     cfg = XenoidConfig(**values)
     _validate_config(cfg)
     return cfg
@@ -372,6 +386,18 @@ def _validate_config(cfg: XenoidConfig) -> None:
         raise InstanceError("instance_identity_mismatch", "unsupported instance config schema")
     if cfg.backend not in {"colima-docker", "macos-colima", "linux-docker"}:
         raise InstanceError("resource_conflict", "unsupported backend")
+    from .cold_profile import normalize_cold_profile
+    try:
+        normalize_cold_profile(getattr(cfg, "cold_profile", None))
+    except (ValueError, TypeError, KeyError) as error:
+        raise InstanceError("cold_profile_invalid", str(error)) from error
+    renderer = cfg.graphics_renderer
+    if renderer is not None and (
+        not isinstance(renderer, str) or not renderer or len(renderer) > 96
+        or renderer != renderer.strip() or renderer == "native"
+        or any(ord(character) < 32 or ord(character) > 126 for character in renderer)
+    ):
+        raise InstanceError("graphics_renderer_invalid", "invalid reported GL renderer label")
     validate_image_reference(cfg.image)
     validate_image_reference(
         cfg.runtime_image_tag,
@@ -823,7 +849,7 @@ def _write_instance_transaction(
     _atomic_json(registry_path, registry)
     try:
         _atomic_json(allocation_path, asdict(pending))
-        _atomic_json(context.config_path, asdict(cfg))
+        _atomic_json(context.config_path, config_dict(cfg))
         if legacy:
             _atomic_json(
                 context.state_root / "legacy-engine.json",
@@ -835,11 +861,11 @@ def _write_instance_transaction(
 
             DeviceIdentityStore(context).initialize()
             location_store = LocationStateStore(context.state_root, cfg.network_dns_servers)
-            location_state, _ = location_store.ensure(
+            location_state, location_created = location_store.ensure(
                 context.instance_id,
                 DEFAULT_COUNTRY,
             )
-            if location_state.get("pending") is None:
+            if location_created and location_state.get("pending") is None:
                 location_store.set_desired(DEFAULT_COUNTRY)
         registry["leases"][context.instance_id] = asdict(committed)
         registry["pending"].pop(lease.transaction_id, None)
@@ -950,7 +976,7 @@ def _config_template_overrides(raw: Any) -> dict[str, Any]:
 
 
 def _clone_config_overrides(source: XenoidConfig) -> dict[str, Any]:
-    values = asdict(source)
+    values = config_dict(source)
     excluded = {"instance_name", "instance_id", "schema_version", "android_adb_port"}
     return {key: values[key] for key in values if key not in excluded}
 
@@ -1213,7 +1239,7 @@ def save_config(context: InstanceContext, cfg: XenoidConfig) -> Path:
     _validate_config(cfg)
     if cfg.instance_name != context.instance_name or cfg.instance_id != context.instance_id:
         raise InstanceError("instance_identity_mismatch", "cannot change instance identity")
-    _atomic_json(context.config_path, asdict(cfg))
+    _atomic_json(context.config_path, config_dict(cfg))
     return context.config_path
 
 
@@ -1225,7 +1251,7 @@ def merge_config(
     immutable = {"instance_name", "instance_id", "schema_version"}
     if any(key in immutable for key in overrides):
         raise InstanceError("instance_identity_mismatch", "instance identity is immutable")
-    data = asdict(cfg)
+    data = config_dict(cfg)
     data.update({key: value for key, value in overrides.items() if value is not None})
     unknown = set(data) - set(XenoidConfig.__dataclass_fields__)
     if unknown:

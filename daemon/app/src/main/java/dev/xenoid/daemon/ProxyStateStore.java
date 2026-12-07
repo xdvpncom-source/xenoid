@@ -900,6 +900,7 @@ final class ProxyStateStore {
                 "udpAllowed", source.udpAllowed,
                 "allowInsecureHttp", source.allowInsecureHttp,
                 "ipv6Allowed", source.ipv6Allowed);
+        if (source.failurePolicy != null) object.put("failurePolicy", source.failurePolicy);
         byte[] bytes = canonicalBytes(object);
         if (bytes.length > MAX_SOURCE_BYTES + 2048) {
             wipe(bytes);
@@ -919,6 +920,9 @@ final class ProxyStateStore {
             object = new LinkedHashMap<>(object);
             object.put("ipv6Allowed", Boolean.TRUE);
         }
+        Object failurePolicy = object.get("failurePolicy");
+        object = new LinkedHashMap<>(object);
+        object.remove("failurePolicy");
         requireExactKeys(object, "kind", "source", "selectedNode", "udpAllowed",
                 "allowInsecureHttp", "ipv6Allowed");
         Source source = new Source(
@@ -927,7 +931,7 @@ final class ProxyStateStore {
                 requireString(object, "selectedNode"),
                 requireBoolean(object, "udpAllowed"),
                 requireBoolean(object, "allowInsecureHttp"),
-                requireBoolean(object, "ipv6Allowed"));
+                requireBoolean(object, "ipv6Allowed"), ProxyFailurePolicy.normalize(failurePolicy));
         validateSource(source);
         return source;
     }
@@ -1811,6 +1815,7 @@ final class ProxyStateStore {
         final boolean udpAllowed;
         final boolean allowInsecureHttp;
         final boolean ipv6Allowed;
+        final Map<String, Object> failurePolicy;
 
         Source(
                 String kind,
@@ -1819,12 +1824,18 @@ final class ProxyStateStore {
                 boolean udpAllowed,
                 boolean allowInsecureHttp,
                 boolean ipv6Allowed) {
+            this(kind, value, selectedNode, udpAllowed, allowInsecureHttp, ipv6Allowed, null);
+        }
+
+        Source(String kind, String value, String selectedNode, boolean udpAllowed,
+                boolean allowInsecureHttp, boolean ipv6Allowed, Map<String, Object> failurePolicy) {
             this.kind = kind;
             this.value = value;
             this.selectedNode = selectedNode;
             this.udpAllowed = udpAllowed;
             this.allowInsecureHttp = allowInsecureHttp;
             this.ipv6Allowed = ipv6Allowed;
+            this.failurePolicy = ProxyFailurePolicy.normalize(failurePolicy);
         }
 
         boolean sameAs(Source other) {
@@ -1834,7 +1845,8 @@ final class ProxyStateStore {
                     && selectedNode.equals(other.selectedNode)
                     && udpAllowed == other.udpAllowed
                     && allowInsecureHttp == other.allowInsecureHttp
-                    && ipv6Allowed == other.ipv6Allowed;
+                    && ipv6Allowed == other.ipv6Allowed
+                    && java.util.Objects.equals(failurePolicy, other.failurePolicy);
         }
     }
 

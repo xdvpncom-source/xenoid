@@ -138,6 +138,10 @@ def test_host_mutators_quarantine_before_daemon_commit() -> None:
             events.append("quarantine")
             return {"ok": True}
 
+        @staticmethod
+        def proxy_failure_policy() -> dict:
+            return {"ok": True}
+
     class Daemon:
         @staticmethod
         def proxy_source(*_args: object, **_kwargs: object) -> dict:
@@ -371,6 +375,10 @@ def test_terminal_failed_check_allocates_fresh_evidence() -> None:
 
         @staticmethod
         def proxy_quarantine(*_args: object, **_kwargs: object) -> dict:
+            return {"ok": True}
+
+        @staticmethod
+        def proxy_failure_policy() -> dict:
             return {"ok": True}
 
     class Daemon:

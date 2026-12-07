@@ -281,8 +281,10 @@ final class LocationIdentityManager {
             throw new IllegalStateException("location_identity_split_brain");
         }
         convergeProvisioning();
-        String locale = firstLocale(state);
-        String timezone = string(state, "timezone");
+        UserUiPreferences.RegionalSettings userPreferences = UserUiPreferences.regionalSettings(
+                context, array(state, "locale"), string(state, "timezone"));
+        String locale = userPreferences.locales.get(0);
+        String timezone = userPreferences.timezone;
         String operatorNumeric = string(state, "operatorNumeric");
         // Radio/framework surfaces settle after boot; grant them a bounded
         // window that must stay well under the host's 120s verify timeout, or
@@ -736,11 +738,13 @@ final class LocationIdentityManager {
         if (!Boolean.TRUE.equals(result.get("ok"))) throw new IllegalStateException("location_dns_apply_failed");
     }
 
-    private static void setLocationProperties(Map<String, Object> profile, Map<String, Object> cell,
+    private void setLocationProperties(Map<String, Object> profile, Map<String, Object> cell,
             String digest) {
-        String locale = (String) array(profile, "locale").get(0);
+        UserUiPreferences.RegionalSettings userPreferences = UserUiPreferences.regionalSettings(
+                context, array(profile, "locale"), string(profile, "timezone"));
+        String locale = userPreferences.locales.get(0);
         String command = "set -eu;setprop persist.sys.locale " + quote(locale)
-                + ";setprop persist.sys.timezone " + quote(string(profile, "timezone"))
+                + ";setprop persist.sys.timezone " + quote(userPreferences.timezone)
                 + ";setprop persist.xenoid.radio.lte_band " + quote(Long.toString(strictLong(cell, "band", 1)))
                 + ";setprop persist.xenoid.radio.lte_bandwidth_khz " + quote(Long.toString(strictLong(cell, "bandwidthKhz", 1)))
                 + ";setprop persist.xenoid.radio.profile_digest " + quote(digest);
@@ -876,7 +880,7 @@ final class LocationIdentityManager {
         android.system.Os.chmod(file.getAbsolutePath(), 0600);
     }
 
-    private static Map<String, Object> publicState(Map<String, Object> state) {
+    private Map<String, Object> publicState(Map<String, Object> state) {
         Map<String, Object> result = new LinkedHashMap<>();
         for (String key : new String[]{"state", "locationKey", "profileDigest",
                 "runtimeEpoch", "countryCode", "timezone", "locale", "callingCode", "carrier",
@@ -886,6 +890,12 @@ final class LocationIdentityManager {
         }
         result.put("dataIface", "rmnet_data0");
         result.put("imeManaged", Boolean.TRUE.equals(state.get("imeManaged")));
+        UserUiPreferences.RegionalSettings userPreferences = UserUiPreferences.regionalSettings(
+                context, array(state, "locale"), string(state, "timezone"));
+        result.put("userPreferencesOverride", userPreferences.overridden);
+        result.put("effectiveLocale", userPreferences.locales.get(0));
+        result.put("effectiveLocales", userPreferences.locales);
+        result.put("effectiveTimezone", userPreferences.timezone);
         return result;
     }
 

@@ -39,7 +39,7 @@ from .cellular import (
 LOCATION_SCHEMA = "dev.xenoid.location-state/v2"
 _V1_LOCATION_SCHEMA = "dev.xenoid.location-state/v1"
 STAGE_SCHEMA = "dev.xenoid.location-stage/v1"
-DEFAULT_COUNTRY = "SG"
+DEFAULT_COUNTRY = "US"
 STATE_FILENAME = "location-identity.json"
 LEGACY_STATE_FILENAME = "regional-identity.json"
 _SEED_DOMAIN = "xenoid-location-profile/v1:"
@@ -69,6 +69,32 @@ class LocationError(ValueError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+def validate_regeneration_location_target(
+    value: Any, *, sim_epoch: Optional[str] = None,
+    profile_digest: Optional[str] = None,
+) -> dict[str, Any]:
+    """Validate the complete radio target fixed before native mutation."""
+    if (not isinstance(value, Mapping)
+            or set(value) != {"simEpoch", "country", "profile", "profileDigest"}
+            or not isinstance(value["simEpoch"], str)
+            or _SIM_EPOCH.fullmatch(value["simEpoch"]) is None):
+        raise LocationError("device_regeneration_state_invalid")
+    country = normalize_country(value["country"])
+    try:
+        profile = validate_profile(value["profile"])
+    except CellularError as error:
+        raise LocationError("device_regeneration_state_invalid") from error
+    if (value["country"] != country
+            or profile["operator"]["isoCountry"].upper() != country
+            or value["profileDigest"] != profile["identityDigest"]
+            or any(item not in dataset_countries()[country]["locales"] for item in profile["locale"])
+            or len(set(profile["locale"])) != len(profile["locale"])
+            or sim_epoch is not None and value["simEpoch"] != sim_epoch
+            or profile_digest is not None and value["profileDigest"] != profile_digest):
+        raise LocationError("device_regeneration_inputs_changed")
+    return json.loads(json.dumps(dict(value)))
 
 
 def _text(value: Any, maximum: int = 256, *, allow_empty: bool = False) -> str:
@@ -368,7 +394,7 @@ class LocationStateStore:
         return next_state
 
     def ensure(self, instance_id: str, country: Optional[str] = None) -> tuple[dict[str, Any], bool]:
-        """Load the state, creating the SG-default state on first use."""
+        """Load existing state unchanged, or initialize a US-default identity."""
         existing = self.load()
         if existing is not None:
             if existing["instanceId"] != _text(instance_id, 128):
@@ -376,8 +402,18 @@ class LocationStateStore:
             return existing, False
         target = normalize_country(country) if country is not None else DEFAULT_COUNTRY
         master_seed = secrets.token_bytes(32)
+        profile_seed = _derive_seed(master_seed, target, "")
+        initial_options: dict[str, Any] = {}
+        if target == "US":
+            timezones = dataset_countries()[target]["timezones"]
+            zone_seed = hmac.new(profile_seed, b"xenoid-initial-timezone/v1", hashlib.sha256).digest()
+            initial_options = {
+                "timezone": timezones[int.from_bytes(zone_seed, "big") % len(timezones)],
+                "locales": ["en-US"],
+                "msisdn_generation_version": 2,
+            }
         profile = generate_cellular_profile(
-            target, _derive_seed(master_seed, target, ""), dns_servers=list(self._dns_servers)
+            target, profile_seed, dns_servers=list(self._dns_servers), **initial_options
         )
         now = int(time.time())
         state = {
@@ -433,6 +469,7 @@ class LocationStateStore:
             profile = generate_cellular_profile(
                 target, _derive_seed(master_seed, target, state["simEpoch"]),
                 dns_servers=list(self._dns_servers),
+                msisdn_generation_version=2 if target == "US" else 1,
             )
             entry = {
                 "country": target,
@@ -526,7 +563,12 @@ class LocationStateStore:
         }
         return self._write(state), True
 
-    def regeneration_target(self, sim_epoch: str) -> dict[str, Any]:
+    def regeneration_target(
+        self, sim_epoch: str, *, country: Optional[str] = None,
+        timezone: Optional[str] = None, locales: Optional[Sequence[str]] = None,
+        randomize_carrier: bool = False,
+        msisdn_generation_version: int = 1,
+    ) -> dict[str, Any]:
         """Derive, without mutation, the profile pinned by a regeneration.
 
         The desired country's current profile entry pins the carrier
@@ -537,6 +579,10 @@ class LocationStateStore:
         against the pinned dataset and pinning is idempotent, so the
         prepare-time derivation and any crash-resume re-derivation agree
         byte for byte.
+
+        Explicit country/locale/timezone selectors are journaled by the caller.
+        Carrier randomization is opt-in and avoids the active carrier when the
+        selected country has another catalog entry. No host state changes here.
         """
         if not isinstance(sim_epoch, str) or _SIM_EPOCH.fullmatch(sim_epoch) is None:
             raise LocationError("device_regeneration_state_invalid")
@@ -544,14 +590,26 @@ class LocationStateStore:
         if state is None:
             raise LocationError("location_state_missing")
         master_seed = base64.b64decode(state["masterSeed"], validate=True)
-        target = state["desiredCountry"]
+        if type(randomize_carrier) is not bool:
+            raise LocationError("device_regeneration_state_invalid")
+        target = normalize_country(country) if country is not None else state["desiredCountry"]
         entry = state["profiles"].get(target)
-        pin = carrier_pin(entry["profile"]) if entry is not None else None
+        pin = carrier_pin(entry["profile"]) if entry is not None and not randomize_carrier else None
+        options: dict[str, Any] = {}
+        if timezone is not None:
+            options["timezone"] = timezone
+        if locales is not None:
+            options["locales"] = locales
+        active = state.get("active")
+        if randomize_carrier and isinstance(active, Mapping) and active["country"] == target:
+            options["exclude_carrier"] = carrier_pin(state["profiles"][target]["profile"])
         profile = generate_cellular_profile(
             target,
             _derive_seed(master_seed, target, sim_epoch),
             pin=pin,
             dns_servers=list(self._dns_servers),
+            msisdn_generation_version=msisdn_generation_version,
+            **options,
         )
         return {
             "simEpoch": sim_epoch,
@@ -566,6 +624,7 @@ class LocationStateStore:
         sim_epoch: str,
         expected_epoch: Optional[str] = None,
         expected_profile_digest: Optional[str] = None,
+        target: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         """Converge the SIM identity to one journal-pinned epoch.
 
@@ -576,25 +635,35 @@ class LocationStateStore:
         checkout or dataset change mid-transaction fails closed instead of
         writing a profile the journal never fixed.
         """
-        target_info = self.regeneration_target(sim_epoch)
+        pinned_target = target is not None
+        target_info = (validate_regeneration_location_target(target, sim_epoch=sim_epoch,
+                       profile_digest=expected_profile_digest) if target is not None
+                       else self.regeneration_target(sim_epoch))
         state = self.load()
         if state is None:
             raise LocationError("location_state_missing")
         if expected_profile_digest is not None:
-            target = target_info["country"]
+            country = target_info["country"]
             if state["simEpoch"] == sim_epoch:
                 # Already rotated by an earlier attempt: the stored profile
                 # must be the journaled one, never re-derived.
-                stored = state["profiles"].get(target)
+                stored = state["profiles"].get(country)
                 if (
                     stored is None
                     or stored.get("profileDigest") != expected_profile_digest
+                    or pinned_target and (state["desiredCountry"] != country
+                        or stored.get("profile") != target_info["profile"])
                 ):
                     raise LocationError("device_regeneration_inputs_changed")
                 return state
             if target_info["profileDigest"] != expected_profile_digest:
                 raise LocationError("device_regeneration_inputs_changed")
         if state["simEpoch"] == sim_epoch:
+            if pinned_target:
+                stored = state["profiles"].get(target_info["country"])
+                if (state["desiredCountry"] != target_info["country"] or stored is None
+                        or stored.get("profile") != target_info["profile"]):
+                    raise LocationError("device_regeneration_inputs_changed")
             return state
         if expected_epoch is not None and state["simEpoch"] != expected_epoch:
             raise LocationError("device_regeneration_state_invalid")
@@ -608,6 +677,7 @@ class LocationStateStore:
             raise LocationError("device_regeneration_state_invalid")
         state = dict(state)
         state["simEpoch"] = sim_epoch
+        state["desiredCountry"] = target_info["country"]
         state["profiles"] = dict(state["profiles"])
         target = target_info["country"]
         profile = target_info["profile"]
@@ -621,7 +691,7 @@ class LocationStateStore:
         }
         state["profiles"][target] = entry
         pending = state["pending"]
-        if pending is not None or (
+        if pinned_target or pending is not None or (
             state["active"] is not None
             and state["active"]["country"] == target
         ):

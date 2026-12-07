@@ -212,11 +212,12 @@ def exact_catalog_and_virtual_dag() -> None:
         "daemon", "keymint", "input", "hide", "profile", "rootd", "netctl",
         "overlay", "zygote", "svcman", "sensorsHal", "gralloc", "hwcomposer",
         "cameraProvider", "ril", "radioConfig", "shimArm64", "pivot",
-        "propArea", "proxySandbox",
+        "propArea", "profileColdSeed", "profileZygote", "profileHwc",
+        "profilePacer", "rendererControl", "glesRenderer", "proxySandbox",
     )
-    require(artifacts.ALL_TARGETS == expected, "the exact 20 target names/order changed")
+    require(artifacts.ALL_TARGETS == expected, "the declared target names/order changed")
     require(tuple(artifacts.TARGETS) == expected, "TARGETS does not match ALL_TARGETS")
-    require(len(set(artifacts.ALL_TARGETS)) == 20, "duplicate target name")
+    require(len(set(artifacts.ALL_TARGETS)) == 26, "duplicate target name")
     require(dataclasses.is_dataclass(artifacts.BuildTarget), "BuildTarget is not a record")
     require(artifacts.BuildTarget.__dataclass_params__.frozen, "BuildTarget is mutable")
     require(artifacts.OutputSpec.__dataclass_params__.frozen, "OutputSpec is mutable")
@@ -230,7 +231,7 @@ def exact_catalog_and_virtual_dag() -> None:
         "cameraProvider", "ril", "radioConfig",
     ), "runtimeContext dependency closure changed")
     require(consumers["liveDeploy"] ==
-            ("daemon", "rootd", "shimArm64", "proxySandbox"),
+            ("daemon", "rootd", "shimArm64", "proxySandbox", "rendererControl", "glesRenderer"),
             "liveDeploy dependency closure changed")
     require(consumers["release"] == expected, "release is not the full closure")
 
@@ -272,6 +273,13 @@ def exact_catalog_and_virtual_dag() -> None:
         "shimArm64": ("native/xenoid-shim/libxenoid_shim-arm64.so",),
         "pivot": ("native/xenoid-pivot/xenoid-pivot",),
         "propArea": ("native/xenoid-hide/xenoid-prop-area",),
+        "profileColdSeed": ("native/xenoid-profile-runtime/xenoid-cold-seed",),
+        "profileZygote": ("native/xenoid-profile-runtime/libprofile_identity.so",),
+        "profileHwc": ("native/xenoid-profile-runtime/hwcomposer.profile.so",),
+        "profilePacer": ("native/xenoid-frame-pacer/libgui_pacer.so",),
+        "rendererControl": ("native/xenoid-renderer/xenoid-renderer",),
+        "glesRenderer": ("native/xenoid-renderer/libGLESv2_angle.so",
+                         "native/xenoid-renderer/renderer-label.json"),
         "proxySandbox":
             ("native/xenoid-proxy-sandbox/xenoid-proxy-sandbox",),
     }
@@ -303,7 +311,8 @@ def exact_catalog_and_virtual_dag() -> None:
                     f"data artifact format changed for {output.path}",
                 )
             else:
-                expected_mode = 0o555 if name == "proxySandbox" else 0o755
+                expected_mode = (0o555 if name == "proxySandbox" else
+                                 0o644 if name == "glesRenderer" else 0o755)
                 expected_machine = (
                     ("X86_64", "EM_X86_64")
                     if output.path.endswith("x86_64")
@@ -313,10 +322,12 @@ def exact_catalog_and_virtual_dag() -> None:
                         output.elf_machine in expected_machine and
                         output.elf_class == 64,
                         f"mode/ELF architecture changed for {output.path}")
-                if name == "pivot":
+                require(output.preserve_elf is (name == "glesRenderer"),
+                        f"ELF preservation contract changed for {output.path}")
+                if name in {"pivot", "profileColdSeed", "rendererControl"}:
                     require(output.elf_type in ("EXEC", "ET_EXEC") and
                             output.interpreter is False,
-                            "pivot is no longer a static ARM64 executable")
+                            f"{name} is no longer a static ARM64 executable")
                 elif name == "proxySandbox":
                     require(output.elf_type in ("DYN", "PIE", "ET_DYN") and
                             output.interpreter is False,
@@ -328,6 +339,10 @@ def exact_catalog_and_virtual_dag() -> None:
                    if target.output_directory == "native/xenoid-hide"}
     require(shared_hide == {"hide", "overlay", "propArea"},
             "shared xenoid-hide serialization set is incomplete")
+    shared_renderer = {name for name, target in artifacts.TARGETS.items()
+                       if target.output_directory == "native/xenoid-renderer"}
+    require(shared_renderer == {"rendererControl", "glesRenderer"},
+            "shared renderer serialization set is incomplete")
 
 
 @contract_case("sourceToolEnvironmentInvalidation")

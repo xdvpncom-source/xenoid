@@ -10,7 +10,11 @@ import sys
 import time
 
 
-ROOT = Path(__file__).resolve().parents[1]
+import argparse
+_parser = argparse.ArgumentParser(description=__doc__)
+_parser.add_argument('--project-root', type=Path)
+_arguments = _parser.parse_args()
+ROOT = (_arguments.project_root or Path(__file__).resolve().parents[1]).resolve(strict=True)
 DAEMON = ROOT / "daemon"
 TEST_CLASS = "dev.xenoid.daemon.ProxyStateStoreTest"
 sys.path.insert(0, str(ROOT / "src"))
@@ -18,6 +22,19 @@ from xenoid.process import run_bounded  # noqa: E402
 
 
 def _gradle_command() -> list[str] | None:
+    # Test-only explicit launcher; never change PATH or the daemon build inputs.
+    explicit = os.environ.get("XENOID_PROXY_STATE_GRADLE")
+    if explicit:
+        import stat
+        path = Path(explicit)
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("gradle_test_launcher_must_be_absolute_canonical")
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022
+                or not os.access(path, os.X_OK)):
+            raise ValueError("gradle_test_launcher_untrusted")
+        return [str(path)]
     wrapper = DAEMON / "gradlew"
     if wrapper.is_file() and os.access(wrapper, os.X_OK):
         return [str(wrapper)]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import base64
 import ctypes
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -35,6 +36,8 @@ except ModuleNotFoundError:
         raise
     sys.path.insert(0, str(module_root))
     from xenoid.proxy_protocol import ProxyProtocolError, derive_key, open_response, seal_request
+
+from xenoid.proxy_source import (ProxyRoutingError, apply_proxy_routing_config, load_proxy_routing_policy)
 
 SCHEMA = "dev.xenoid.proxy-engine/v1"
 IPC_SCHEMA = "dev.xenoid.proxy-engine.ipc/v1"
@@ -81,6 +84,36 @@ class AgentFailure(Exception):
 class ChannelAuthenticationFailure(AgentFailure):
     pass
 
+
+class DesiredStateAdvanced(AgentFailure):
+    """An authenticated probe observed a newer desired check/generation."""
+
+
+class TransientTransportFailure(AgentFailure):
+    """A known network/socket resource failure, never an authentication failure."""
+
+
+def _transport_failure(error: OSError) -> AgentFailure:
+    retryable = {
+        errno.EAGAIN, errno.EINTR, errno.EMFILE, errno.ENFILE,
+        errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.ECONNABORTED,
+        errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH,
+        errno.ENETDOWN, errno.ENETUNREACH,
+        errno.EPIPE, errno.ETIMEDOUT,
+    }
+    if isinstance(error, TimeoutError) or error.errno in retryable:
+        return TransientTransportFailure("engine_unavailable")
+    return AgentFailure("engine_unavailable")
+
+
+def _sleep_stoppable(seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while not _STOP:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
+
 def _strict_pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in items:
@@ -111,8 +144,8 @@ def _canonical(value: Any) -> bytes:
         raise AgentFailure("agent_schema_invalid") from exc
 
 
-def _require_keys(value: Mapping[str, Any], expected: set[str]) -> None:
-    if set(value) != expected:
+def _require_keys(value: Mapping[str, Any], expected: set[str], optional: set[str] | None = None) -> None:
+    if not expected.issubset(value) or set(value) - (expected | (optional or set())):
         raise AgentFailure("agent_schema_invalid")
 
 
@@ -382,7 +415,7 @@ class EngineIPC:
         try:
             info = self._path.stat(follow_symlinks=False)
         except OSError as exc:
-            raise AgentFailure("engine_unavailable") from exc
+            raise _transport_failure(exc) from exc
         if (
             not stat.S_ISSOCK(info.st_mode)
             or info.st_uid != 0
@@ -390,17 +423,23 @@ class EngineIPC:
             or stat.S_IMODE(info.st_mode) != 0o660
         ):
             raise AgentFailure("engine_unavailable")
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
-        connection.settimeout(timeout)
+        connection = None
         try:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+            connection.settimeout(timeout)
             connection.connect(str(self._path))
             credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             _, peer_uid, _ = struct.unpack("3i", credentials)
             if peer_uid != 0:
-                raise AgentFailure("engine_unavailable")
+                raise ChannelAuthenticationFailure("agent_channel_auth_failed")
             return connection
+        except OSError as exc:
+            if connection is not None:
+                connection.close()
+            raise _transport_failure(exc) from exc
         except BaseException:
-            connection.close()
+            if connection is not None:
+                connection.close()
             raise
 
     def call(
@@ -413,7 +452,7 @@ class EngineIPC:
         timeout: float = ROOT_TIMEOUT,
     ) -> tuple[dict[str, Any], list[int]]:
         if method not in {
-            "status", "writeConfig", "prepare", "apply", "off", "quarantine",
+            "status", "liveness", "writeConfig", "prepare", "apply", "off", "quarantine",
             "spawnCompiler", "spawnFetcher", "stopWorker", "daemonRequest",
         }:
             raise AgentFailure("agent_internal_error")
@@ -446,7 +485,11 @@ class EngineIPC:
                     values = array.array("i")
                     values.frombytes(data[: len(data) - (len(data) % values.itemsize)])
                     received.extend(values.tolist())
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
+            for item in received:
+                os.close(item)
+            raise _transport_failure(exc) from exc
+        except ValueError as exc:
             for item in received:
                 os.close(item)
             raise AgentFailure("engine_unavailable") from exc
@@ -485,7 +528,10 @@ class EngineIPC:
     def write_config(self, value: dict[str, Any]) -> None:
         if not hasattr(os, "memfd_create"):
             raise AgentFailure("engine_unavailable")
-        descriptor = os.memfd_create("xenoid-proxy-config", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        try:
+            descriptor = os.memfd_create("xenoid-proxy-config", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        except OSError as exc:
+            raise _transport_failure(exc) from exc
         try:
             encoded = _canonical(value)
             offset = 0
@@ -507,10 +553,13 @@ class EngineIPC:
     def _sealed_memfd(name: str, payload: bytes) -> int:
         if not hasattr(os, "memfd_create") or not payload or len(payload) > MAX_CHANNEL_BYTES:
             raise AgentFailure("engine_unavailable")
-        descriptor = os.memfd_create(
-            name,
-            os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
-        )
+        try:
+            descriptor = os.memfd_create(
+                name,
+                os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+            )
+        except OSError as exc:
+            raise _transport_failure(exc) from exc
         try:
             offset = 0
             while offset < len(payload):
@@ -585,7 +634,9 @@ class EngineIPC:
             if len(output) != size:
                 raise AgentFailure("engine_unavailable")
             return bytes(output)
-        except (OSError, UnicodeError) as exc:
+        except OSError as exc:
+            raise _transport_failure(exc) from exc
+        except UnicodeError as exc:
             raise AgentFailure("engine_unavailable") from exc
         finally:
             os.close(descriptor)
@@ -617,8 +668,8 @@ def _engine() -> EngineIPC:
 
 def _run_root(action: str, _manifest_path: Path, payload: bytes | None = None) -> dict[str, Any]:
     client = _engine()
-    if action == "status":
-        body, _ = client.call("status", {})
+    if action in {"status", "liveness"}:
+        body, _ = client.call(action, {})
         return body
     if action == "write-config":
         if payload is None:
@@ -643,14 +694,14 @@ def _commit_candidate() -> None:
     _engine().call("apply", {"target": "candidate", "commit": True})
 
 
-def _live_status(manifest: dict[str, Any], manifest_path: Path) -> dict[str, Any]:
-    value = _run_root("status", manifest_path)
+def _live_status(manifest: dict[str, Any], manifest_path: Path, *, lightweight: bool = False) -> dict[str, Any]:
+    value = _run_root("liveness" if lightweight else "status", manifest_path)
     required = {
         "ok", "instanceId", "resourceTag", "runtimeEpoch", "generation", "manifestDigest",
         "phase", "structuralApplied", "dataPlaneVerified", "capabilities", "counters",
         "selectedNode", "nodeCount",
     }
-    if set(value) - (required | {"evidence"}) or not required.issubset(value):
+    if set(value) - (required | {"evidence", "failurePolicy", "failurePolicyDigest"}) or not required.issubset(value):
         raise AgentFailure("manifest_live_mismatch")
     if value["ok"] is not True:
         raise AgentFailure("manifest_live_mismatch")
@@ -678,6 +729,15 @@ def _live_status(manifest: dict[str, Any], manifest_path: Path) -> dict[str, Any
         raise AgentFailure("manifest_live_mismatch")
     if not isinstance(value["nodeCount"], int) or isinstance(value["nodeCount"], bool) or not 0 <= value["nodeCount"] <= 512:
         raise AgentFailure("manifest_live_mismatch")
+    policy_keys = {"failurePolicy", "failurePolicyDigest"}
+    if policy_keys.intersection(value):
+        try:
+            from xenoid.proxy_source import normalize_proxy_failure_policy
+            policy = normalize_proxy_failure_policy(value["failurePolicy"])
+        except (KeyError, ValueError, TypeError, ProxyRoutingError) as exc:
+            raise AgentFailure("manifest_live_mismatch") from exc
+        if value.get("failurePolicyDigest") != hashlib.sha256(_canonical(policy)).hexdigest():
+            raise AgentFailure("manifest_live_mismatch")
     if "evidence" in value and not isinstance(value["evidence"], dict):
         raise AgentFailure("manifest_live_mismatch")
     return value
@@ -929,6 +989,8 @@ class DaemonChannel:
         except AgentFailure as exc:
             if exc.code == "agent_channel_auth_failed":
                 raise ChannelAuthenticationFailure("agent_channel_auth_failed") from exc
+            if exc.code == "agent_channel_unreachable":
+                raise TransientTransportFailure(exc.code) from exc
             raise
         try:
             outer = _loads(payload, "agent_channel_auth_failed")
@@ -966,14 +1028,16 @@ class DaemonChannel:
                 return self._once(operation, body)
             except ChannelAuthenticationFailure:
                 raise
-            except AgentFailure as exc:
+            except TransientTransportFailure as exc:
                 failure = exc
         raise failure or AgentFailure("agent_channel_unreachable")
 
 
 def _desired(channel: DaemonChannel, manifest: dict[str, Any], floor: int) -> dict[str, Any]:
     value = channel.call("desired", {})
-    _require_keys(value, {"schemaVersion", "instanceId", "generation", "enabled", "checkId", "source"})
+    _require_keys(value, {"schemaVersion", "instanceId", "generation", "enabled", "checkId", "source"}, {"diagnosticRequested"})
+    if "diagnosticRequested" in value and not isinstance(value["diagnosticRequested"], bool):
+        raise AgentFailure("agent_schema_invalid")
     if value["schemaVersion"] != 2 or value["instanceId"] != manifest["instanceId"]:
         raise ChannelAuthenticationFailure("runtime_epoch_mismatch")
     generation = value["generation"]
@@ -992,7 +1056,7 @@ def _desired(channel: DaemonChannel, manifest: dict[str, Any], floor: int) -> di
             # Daemons predating the IPv4-only mode implicitly allow IPv6.
             source = dict(source)
             source["ipv6Allowed"] = True
-        _require_keys(source, {"kind", "value", "selectedNode", "udpAllowed", "allowInsecureHttp", "ipv6Allowed"})
+        _require_keys(source, {"kind", "value", "selectedNode", "udpAllowed", "allowInsecureHttp", "ipv6Allowed"}, {"failurePolicy"})
         if source["kind"] not in {"endpoint", "uri_list", "clash", "subscription"}:
             raise AgentFailure("source_invalid")
         if not isinstance(source["value"], str) or not source["value"] or len(source["value"].encode("utf-8")) > MAX_SOURCE_BYTES:
@@ -1485,11 +1549,105 @@ def _report_status(
     }
     if live["phase"] != "off":
         report["checkId"] = desired["checkId"]
+    if live.get("failurePolicy") == "retry_proxy":
+        for key in ("failurePolicy", "failurePolicyDigest", "upstreamState"):
+            report[key] = live[key]
     if error_code:
         report["errorCode"] = error_code
     if len(_canonical(report)) > 60 * 1024:
         raise AgentFailure("source_invalid")
     channel.call("report", report)
+
+
+def _retry_schedule(policy: dict[str, Any] | None, count: int) -> tuple[int, float]:
+    delays = policy["retry_delays_seconds"] if policy else (5.0, 15.0, 60.0, 60.0)
+    count = min(count + 1, len(delays))
+    return count, delays[count - 1]
+
+
+def _retry_policy(desired: dict[str, Any]) -> dict[str, Any] | None:
+    host = load_proxy_routing_policy().get("failure_policy")
+    source = desired.get("source") or {}
+    wanted = source.get("failurePolicy")
+    if host is None and wanted is None:
+        return None
+    try:
+        from xenoid.proxy_source import normalize_proxy_failure_policy
+        normalized = normalize_proxy_failure_policy(wanted)
+        trusted = normalize_proxy_failure_policy(host)
+    except (ValueError, TypeError, ProxyRoutingError) as exc:
+        raise AgentFailure("failure_policy_mismatch") from exc
+    if normalized != trusted:
+        raise AgentFailure("failure_policy_mismatch")
+    return normalized
+
+
+def _continuous_live(live: dict[str, Any], policy: dict[str, Any], *,
+                     upstream: str = "unknown", verified: bool = False) -> dict[str, Any]:
+    if not live["structuralApplied"] or live["phase"] != "active":
+        raise AgentFailure("engine_structure_mismatch")
+    if upstream not in {"unknown", "online", "retrying"} or verified != (upstream == "online"):
+        raise AgentFailure("agent_internal_error")
+    result = dict(live)
+    result.update(failurePolicy="retry_proxy",
+                  failurePolicyDigest=hashlib.sha256(_canonical(policy)).hexdigest(),
+                  upstreamState=upstream, dataPlaneVerified=verified)
+    return result
+
+
+def _continuous_diagnostic(channel, desired, manifest, manifest_path, before, policy):
+    try:
+        observed = _probe_data_plane(channel, desired, manifest, manifest_path, before)
+    except (ChannelAuthenticationFailure, DesiredStateAdvanced):
+        raise
+    except AgentFailure as exc:
+        if exc.code == "data_plane_unverified":
+            # An application VPN can carry this diagnostic without advancing
+            # the underlay meters. Re-audit the route without claiming that
+            # the diagnostic proved proxy reachability.
+            after = _live_status(manifest, manifest_path)
+            expected_counters = {
+                "ingress", "proxyUplink", "egress",
+                "ingressBytes", "proxyUplinkBytes", "egressBytes",
+            } | {
+                capability[:-len("Proxy")] + stage
+                for capability in CAPABILITY_KEYS
+                for stage in ("Ingress", "Uplink", "Egress")
+            }
+            digest = hashlib.sha256(_canonical(policy)).hexdigest()
+            for state in (before, after):
+                if (
+                    any(name not in state or name not in manifest or state[name] != manifest[name] for name in (
+                        "instanceId", "resourceTag", "runtimeEpoch", "manifestDigest",
+                    ))
+                    or type(state.get("generation")) is not int
+                    or state.get("generation") != desired["generation"]
+                    or state.get("phase") != "active"
+                    or state.get("structuralApplied") is not True
+                ):
+                    raise AgentFailure("manifest_live_mismatch")
+                if state.get("failurePolicy") != policy or state.get("failurePolicyDigest") != digest:
+                    raise AgentFailure("failure_policy_mismatch")
+                counters = state.get("counters")
+                if (
+                    not isinstance(counters, dict)
+                    or set(counters) != expected_counters
+                    or any(type(value) is not int or value < 0 for value in counters.values())
+                ):
+                    raise AgentFailure("data_plane_unverified")
+            if any(after["counters"][key] < before["counters"][key] for key in expected_counters):
+                raise AgentFailure("data_plane_unverified")
+            return _continuous_live(after, policy), "probe_path_unverified"
+        if exc.code not in {"probe_timeout", "probe_failed", "proxy_outbound_unavailable"}:
+            raise
+        result = _continuous_live(before, policy, upstream="retrying")
+        capabilities = getattr(exc, "capabilities", None)
+        if isinstance(capabilities, dict) and set(capabilities) == CAPABILITY_KEYS and all(isinstance(value, bool) for value in capabilities.values()):
+            result["capabilities"] = dict(capabilities)
+        return result, exc.code
+    if observed.get("dataPlaneVerified") is not True:
+        raise AgentFailure("data_plane_unverified")
+    return _continuous_live(observed, policy, upstream="online", verified=True), ""
 
 
 def _probe_data_plane(
@@ -1523,8 +1681,13 @@ def _probe_data_plane(
         or (error_code != "" and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_code))
     ):
         raise ChannelAuthenticationFailure("agent_channel_auth_failed")
+    if error_code == "stale_probe":
+        raise DesiredStateAdvanced(error_code)
     if error_code:
-        raise AgentFailure(error_code)
+        failure = AgentFailure(error_code)
+        if error_code in {"probe_timeout", "probe_failed", "proxy_outbound_unavailable"}:
+            failure.capabilities = dict(capabilities)
+        raise failure
     udp_allowed = desired["source"]["udpAllowed"]
     ipv6_allowed = desired["source"].get("ipv6Allowed", True)
     if not isinstance(ipv6_allowed, bool):
@@ -1605,238 +1768,375 @@ def _run(
     retry_count = 0
     retry_at = 0.0
     retry_error = ""
+    last_local_check = 0.0
+    retry_policy = None
     try:
+        transient_retry_count = 0
+        transient_error = ""
         while not _STOP:
-            desired = _desired(channel, manifest, floor)
-            generation = desired["generation"]
-            if verified_old:
-                _write_health(manifest, "ready", active_generation)
-            if generation < last_seen or desired["checkId"] < last_check:
-                raise ChannelAuthenticationFailure("agent_stale")
-            _engine().generation = generation
-            now = time.monotonic()
-            candidate_due = (
-                generation != active_generation
-                and (generation != retry_generation or now >= retry_at)
-            )
-            changed = generation != last_seen or candidate_due
-            if retry_generation == generation and now < retry_at:
-                _write_health(
-                    manifest,
-                    "error" if verified_old else "quarantined",
-                    generation,
-                    retry_error,
-                )
-            refresh_due = desired["enabled"] and now - last_refresh >= REFRESH_SECONDS
-            check_due = desired["checkId"] > last_check
-            last_seen = generation
-
-            if not desired["enabled"]:
-                live = _live_status(manifest, manifest_path)
-                if live["phase"] != "off" or live["generation"] < generation:
-                    _run_root("off", manifest_path)
-                    live = _live_status(manifest, manifest_path)
-                if (
-                    live["phase"] != "off"
-                    or live["generation"] < generation
-                    or live["structuralApplied"] is not True
-                    or live["dataPlaneVerified"] is not True
-                ):
-                    raise AgentFailure("off_unverified")
-                live.update({"generation": generation, "selectedNode": "", "nodeCount": 0, "nodes": []})
-                _report_status(channel, desired, live)
-                _write_health(manifest, "disabled", generation)
-                active_generation, active_digest, active_nodes, active_selected = generation, "", [], ""
-                verified_old = False
-                last_check = desired["checkId"]
-                retry_generation, retry_count, retry_at, retry_error = -1, 0, 0.0, ""
-                time.sleep(POLL_SECONDS)
-                continue
-
-            if desired["source"] is None:
-                _quarantine(manifest_path)
-                _report_failure(channel, desired, "source_invalid", True)
-                _write_health(manifest, "quarantined", generation, "source_invalid")
-                active_generation, active_digest, active_nodes, active_selected = -1, "", [], ""
-                verified_old = False
-                time.sleep(POLL_SECONDS)
-                continue
-
-            if changed or refresh_due:
-                _write_health(manifest, "applying", generation)
-                candidate_staged = False
-                had_verified_old = verified_old
-                report_nodes: list[str] = []
-                report_selected = ""
-                try:
-                    if _live_status(manifest, manifest_path)["phase"] == "off":
-                        _run_root("prepare", manifest_path)
-                    _validate_binary(ENGINE_BINARY, manifest["engine"]["binarySha256"])
-                    compiled = _compile_source(manifest, desired["source"], metadata)
-                    nodes = compiled["nodeNames"]
-                    if (
-                        len(nodes) > 512
-                        or len(set(nodes)) != len(nodes)
-                        or any(
-                            not isinstance(name, str)
-                            or not 1 <= len(name.encode("utf-8")) <= 128
-                            or any(ord(character) < 32 or ord(character) == 127 for character in name)
-                            for name in nodes
-                        )
-                    ):
-                        raise AgentFailure("source_invalid")
-                    selected = desired["source"]["selectedNode"]
-                    if selected and selected not in nodes:
-                        raise AgentFailure("selection_missing")
-                    report_nodes = list(nodes)
-                    report_selected = selected
-                    config_digest = hashlib.sha256(_canonical(compiled["config"])).hexdigest()
-                    if generation != active_generation or config_digest != active_digest:
-                        candidate = {
-                            "instanceId": manifest["instanceId"], "runtimeEpoch": manifest["runtimeEpoch"],
-                            "generation": generation, "config": compiled["config"],
-                        }
-                        _run_root("write-config", manifest_path, _canonical(candidate))
-                        if retry_generation != generation:
-                            _report_staging(channel, desired)
-                        candidate_staged = True
-                        _run_root("apply", manifest_path)
-                    elif not check_due and verified_old:
-                        last_refresh = time.monotonic()
-                        _write_health(manifest, "ready", generation)
-                        continue
-                    before = _live_status(manifest, manifest_path)
-                    if before["generation"] != generation or not before["structuralApplied"]:
-                        raise AgentFailure("data_plane_unverified")
-                    before.update({"selectedNode": selected, "nodeCount": len(nodes), "nodes": nodes})
-                    if not (check_due or candidate_staged):
-                        raise AgentFailure("data_plane_unverified")
-                    live = _probe_data_plane(channel, desired, manifest, manifest_path, before)
-                    if candidate_staged:
-                        _commit_candidate()
-                    live.update({"selectedNode": selected, "nodeCount": len(nodes), "nodes": nodes})
-                    _report_status(channel, desired, live)
-                    active_generation, active_digest = generation, config_digest
-                    active_nodes, active_selected = list(nodes), selected
-                    verified_old = True
-                    last_refresh = time.monotonic()
-                    last_check = desired["checkId"]
-                    retry_generation, retry_count, retry_at, retry_error = -1, 0, 0.0, ""
-                    _write_health(manifest, "ready", generation)
-                except ChannelAuthenticationFailure:
-                    raise
-                except AgentFailure as exc:
-                    restored_active = False
-                    report_failure = (
-                        retry_generation != generation
-                        or desired["checkId"] > last_check
-                    )
-                    if had_verified_old:
-                        try:
-                            if candidate_staged:
-                                _rollback_previous()
-                            restored_before = _live_status(manifest, manifest_path)
-                            if (
-                                restored_before["generation"] != active_generation
-                                or not restored_before["structuralApplied"]
-                            ):
-                                raise AgentFailure("data_plane_unverified")
-                            restored_before.update({
-                                "selectedNode": active_selected,
-                                "nodeCount": len(active_nodes),
-                                "nodes": active_nodes,
-                            })
-                            restored = _probe_data_plane(
-                                channel,
-                                desired,
-                                manifest,
-                                manifest_path,
-                                restored_before,
-                                expected_generation=active_generation,
-                            )
-                            restored.update({
-                                "selectedNode": active_selected,
-                                "nodeCount": len(active_nodes),
-                                "nodes": active_nodes,
-                            })
-                            # Bind failure to the rejected desired generation while
-                            # proving and releasing quarantine for the restored LKG.
-                            if report_failure:
-                                _report_status(
-                                    channel, desired, restored, error_code=exc.code)
-                            restored_active = True
-                            verified_old = True
-                            last_check = desired["checkId"]
-                        except ChannelAuthenticationFailure:
+            try:
+                desired = _desired(channel, manifest, floor)
+                generation = desired["generation"]
+                retry_policy = _retry_policy(desired) if desired["enabled"] else None
+                if verified_old and not retry_error and not transient_error:
+                    _write_health(manifest, "ready", active_generation)
+                if generation < last_seen or desired["checkId"] < last_check:
+                    raise ChannelAuthenticationFailure("agent_stale")
+                _engine().generation = generation
+                now = time.monotonic()
+                # One local controller request per15s; no external reachability
+                # gate and no full netfilter walk on the3s control poll.
+                if retry_policy and verified_old and active_generation == generation and (now - last_local_check >= 15.0 or bool(transient_error)):
+                    last_local_check = now
+                    try:
+                        local = _live_status(manifest, manifest_path, lightweight=True)
+                        if transient_error:
+                            local.update(selectedNode=active_selected, nodeCount=len(active_nodes), nodes=active_nodes)
+                            _report_status(channel, desired, _continuous_live(local, retry_policy))
+                            transient_error = ""
+                    except AgentFailure as exc:
+                        if exc.code in {"engine_busy", "agent_channel_unreachable"}:
+                            raise TransientTransportFailure(exc.code)
+                        if exc.code not in {"engine_process_failed", "engine_health_failed"}:
                             raise
-                        except AgentFailure:
-                            _quarantine(manifest_path)
-                    else:
-                        try:
-                            if candidate_staged:
-                                _rollback_previous()
-                            else:
-                                _quarantine(manifest_path)
-                        except AgentFailure:
-                            _quarantine(manifest_path)
                         verified_old = False
-                    if not verified_old:
-                        active_generation, active_digest, active_nodes, active_selected = -1, "", [], ""
-                    if not restored_active and report_failure:
-                        _report_failure(
-                            channel,
-                            desired,
-                            exc.code,
-                            True,
-                            nodes=report_nodes,
-                            selected_node=report_selected,
-                        )
-                    if report_failure:
-                        last_check = desired["checkId"]
+                        active_generation, active_digest = -1, ""
+                        retry_generation = generation
+                        retry_count, retry_delay = _retry_schedule(retry_policy, retry_count)
+                        retry_at = now + retry_delay
+                        retry_error = exc.code
+                        _write_health(manifest, "error", generation, exc.code)
+                candidate_due = (
+                    generation != active_generation
+                    and (generation != retry_generation or now >= retry_at)
+                )
+                changed = generation != last_seen or candidate_due
+                if retry_generation == generation and now < retry_at:
                     _write_health(
                         manifest,
-                        "error" if verified_old else "quarantined",
+                        "ready" if retry_policy and verified_old else "error" if verified_old or retry_policy else "quarantined",
                         generation,
-                        exc.code,
+                        retry_error,
                     )
-                    last_refresh = time.monotonic()
-                    if retry_generation != generation:
-                        retry_generation, retry_count = generation, 0
-                    retry_error = exc.code
-                    retry_count = min(retry_count + 1, 4)
-                    retry_at = time.monotonic() + (5.0, 15.0, 60.0, 60.0)[retry_count - 1]
-            elif check_due and verified_old and active_generation == generation:
-                try:
-                    before = _live_status(manifest, manifest_path)
-                    if before["generation"] != generation:
-                        raise AgentFailure("agent_stale")
-                    if not before["structuralApplied"]:
-                        code = {
-                            "active": "engine_process_failed",
-                            "applying": "apply_not_pending",
-                            "quarantined": "engine_quarantined",
-                            "off": "engine_unexpected_off",
-                        }.get(before["phase"], "engine_structure_mismatch")
-                        raise AgentFailure(code)
-                    before.update({
-                        "selectedNode": active_selected, "nodeCount": len(active_nodes), "nodes": active_nodes,
-                    })
-                    live = _probe_data_plane(channel, desired, manifest, manifest_path, before)
-                    live.update({
-                        "selectedNode": active_selected, "nodeCount": len(active_nodes), "nodes": active_nodes,
-                    })
+                refresh_due = desired["enabled"] and (
+                    now >= retry_at if retry_policy and retry_error
+                    else now - last_refresh >= REFRESH_SECONDS
+                )
+                # A recovered control poll is not a fresh data-plane proof.
+                # Re-run the daemon's current check before restoring ready.
+                check_due = (bool(desired.get("diagnosticRequested")) and desired["checkId"] > last_check) if retry_policy else (desired["checkId"] > last_check or bool(transient_error))
+                last_seen = generation
+
+                if not desired["enabled"]:
+                    live = _live_status(manifest, manifest_path)
+                    if live["phase"] != "off" or live["generation"] < generation:
+                        _run_root("off", manifest_path)
+                        live = _live_status(manifest, manifest_path)
+                    if (
+                        live["phase"] != "off"
+                        or live["generation"] < generation
+                        or live["structuralApplied"] is not True
+                        or live["dataPlaneVerified"] is not True
+                    ):
+                        raise AgentFailure("off_unverified")
+                    live.update({"generation": generation, "selectedNode": "", "nodeCount": 0, "nodes": []})
                     _report_status(channel, desired, live)
-                    verified_old = True
+                    transient_error = ""
+                    _write_health(manifest, "disabled", generation)
+                    active_generation, active_digest, active_nodes, active_selected = generation, "", [], ""
+                    verified_old = False
                     last_check = desired["checkId"]
-                    _write_health(manifest, "ready", generation)
-                except ChannelAuthenticationFailure:
-                    raise
-                except AgentFailure as exc:
-                    if not verified_old:
-                        _quarantine(manifest_path)
-                    _report_failure(channel, desired, exc.code, not verified_old)
-                    _write_health(manifest, "error" if verified_old else "quarantined", generation, exc.code)
-            time.sleep(POLL_SECONDS)
+                    retry_generation, retry_count, retry_at, retry_error = -1, 0, 0.0, ""
+                    time.sleep(POLL_SECONDS)
+                    continue
+
+                if desired["source"] is None:
+                    _quarantine(manifest_path)
+                    _report_failure(channel, desired, "source_invalid", True)
+                    _write_health(manifest, "quarantined", generation, "source_invalid")
+                    active_generation, active_digest, active_nodes, active_selected = -1, "", [], ""
+                    verified_old = False
+                    time.sleep(POLL_SECONDS)
+                    continue
+
+                if changed or refresh_due:
+                    _write_health(manifest, "applying", generation)
+                    candidate_staged = False
+                    had_verified_old = verified_old
+                    report_nodes: list[str] = []
+                    report_selected = ""
+                    try:
+                        try:
+                            existing = _live_status(manifest, manifest_path)
+                        except AgentFailure as exc:
+                            if not retry_policy or exc.code not in {"engine_process_failed", "engine_health_failed"}:
+                                raise
+                            existing = {"phase": "active"}
+                        if existing["phase"] == "off":
+                            _run_root("prepare", manifest_path)
+                        _validate_binary(ENGINE_BINARY, manifest["engine"]["binarySha256"])
+                        compiled = _compile_source(manifest, desired["source"], metadata)
+                        try:
+                            compiled["config"] = apply_proxy_routing_config(compiled["config"], load_proxy_routing_policy())
+                        except ProxyRoutingError as exc:
+                            raise AgentFailure("routing_policy_invalid") from exc
+                        nodes = compiled["nodeNames"]
+                        if (
+                            len(nodes) > 512
+                            or len(set(nodes)) != len(nodes)
+                            or any(
+                                not isinstance(name, str)
+                                or not 1 <= len(name.encode("utf-8")) <= 128
+                                or any(ord(character) < 32 or ord(character) == 127 for character in name)
+                                for name in nodes
+                            )
+                        ):
+                            raise AgentFailure("source_invalid")
+                        selected = desired["source"]["selectedNode"]
+                        if selected and selected not in nodes:
+                            raise AgentFailure("selection_missing")
+                        report_nodes = list(nodes)
+                        report_selected = selected
+                        config_digest = hashlib.sha256(_canonical(compiled["config"])).hexdigest()
+                        if generation != active_generation or config_digest != active_digest:
+                            candidate = {
+                                "instanceId": manifest["instanceId"], "runtimeEpoch": manifest["runtimeEpoch"],
+                                "generation": generation, "config": compiled["config"],
+                            }
+                            _run_root("write-config", manifest_path, _canonical(candidate))
+                            if retry_generation != generation:
+                                _report_staging(channel, desired)
+                            candidate_staged = True
+                            _run_root("apply", manifest_path)
+                        elif not check_due and verified_old:
+                            if retry_policy:
+                                refreshed = _live_status(manifest, manifest_path)
+                                if refreshed["generation"] != generation:
+                                    raise AgentFailure("agent_stale")
+                                _report_status(channel, desired, _continuous_live(refreshed, retry_policy))
+                                retry_generation, retry_count, retry_at, retry_error = -1, 0, 0.0, ""
+                                transient_error = ""
+                            last_refresh = time.monotonic()
+                            _write_health(manifest, "ready", generation)
+                            continue
+                        before = _live_status(manifest, manifest_path)
+                        if before["generation"] != generation or not before["structuralApplied"]:
+                            raise AgentFailure("data_plane_unverified")
+                        before.update({"selectedNode": selected, "nodeCount": len(nodes), "nodes": nodes})
+                        diagnostic_error = ""
+                        if retry_policy:
+                            # Commit verified local structure before optional diagnostics.
+                            # Remote reachability cannot destroy this valid candidate.
+                            if candidate_staged:
+                                _commit_candidate()
+                                candidate_staged = False
+                            live = _continuous_live(before, retry_policy)
+                            if check_due:
+                                last_check = desired["checkId"]
+                                live, diagnostic_error = _continuous_diagnostic(channel, desired, manifest, manifest_path, before, retry_policy)
+                        else:
+                            if not (check_due or candidate_staged):
+                                raise AgentFailure("data_plane_unverified")
+                            live = _probe_data_plane(channel, desired, manifest, manifest_path, before)
+                            if candidate_staged:
+                                _commit_candidate()
+                        live.update({"selectedNode": selected, "nodeCount": len(nodes), "nodes": nodes})
+                        if retry_policy:
+                            # A lost report is a control transport failure, not an
+                            # instruction to destroy an already committed route.
+                            active_generation, active_digest = generation, config_digest
+                            active_nodes, active_selected = list(nodes), selected
+                            verified_old = True
+                            last_refresh = time.monotonic()
+                            last_local_check = last_refresh
+                        _report_status(channel, desired, live, error_code=diagnostic_error)
+                        active_generation, active_digest = generation, config_digest
+                        active_nodes, active_selected = list(nodes), selected
+                        verified_old = True
+                        last_refresh = time.monotonic()
+                        last_check = desired["checkId"]
+                        retry_generation, retry_count, retry_at, retry_error = -1, 0, 0.0, ""
+                        transient_error = ""
+                        _write_health(manifest, "ready", generation)
+                    except (ChannelAuthenticationFailure, DesiredStateAdvanced):
+                        raise
+                    except AgentFailure as exc:
+                        if retry_policy and (isinstance(exc, TransientTransportFailure) or exc.code in {"engine_busy", "agent_channel_unreachable"}):
+                            raise TransientTransportFailure(exc.code)
+                        if retry_policy and had_verified_old and active_generation == generation and exc.code in {"source_fetch_denied", "provider_empty", "worker_unavailable", "compiler_unavailable"}:
+                            retained = _live_status(manifest, manifest_path)
+                            if retained["generation"] != generation:
+                                raise AgentFailure("agent_stale")
+                            _report_status(channel, desired, _continuous_live(retained, retry_policy), error_code=exc.code)
+                            _write_health(manifest, "ready", generation, exc.code)
+                            retry_generation = generation
+                            retry_count, retry_delay = _retry_schedule(retry_policy, retry_count)
+                            retry_at = time.monotonic() + retry_delay
+                            retry_error = exc.code
+                            last_refresh = time.monotonic()
+                            time.sleep(POLL_SECONDS)
+                            continue
+                        restored_active = False
+                        report_failure = (
+                            retry_generation != generation
+                            or desired["checkId"] > last_check
+                        )
+                        if had_verified_old:
+                            try:
+                                if candidate_staged:
+                                    _rollback_previous()
+                                restored_before = _live_status(manifest, manifest_path)
+                                if (
+                                    restored_before["generation"] != active_generation
+                                    or not restored_before["structuralApplied"]
+                                ):
+                                    raise AgentFailure("data_plane_unverified")
+                                restored_before.update({
+                                    "selectedNode": active_selected,
+                                    "nodeCount": len(active_nodes),
+                                    "nodes": active_nodes,
+                                })
+                                if retry_policy:
+                                    # LKG restoration is a local ownership/structure
+                                    # operation, not another upstream reachability gate.
+                                    if active_generation != generation:
+                                        raise AgentFailure("agent_stale")
+                                    restored = _continuous_live(restored_before, retry_policy)
+                                else:
+                                    restored = _probe_data_plane(
+                                        channel,
+                                        desired,
+                                        manifest,
+                                        manifest_path,
+                                        restored_before,
+                                        expected_generation=active_generation,
+                                    )
+                                restored.update({
+                                    "selectedNode": active_selected,
+                                    "nodeCount": len(active_nodes),
+                                    "nodes": active_nodes,
+                                })
+                                # Bind failure to the rejected desired generation while
+                                # proving and releasing quarantine for the restored LKG.
+                                if report_failure:
+                                    _report_status(
+                                        channel, desired, restored, error_code=exc.code)
+                                restored_active = True
+                                verified_old = True
+                                last_check = desired["checkId"]
+                            except (ChannelAuthenticationFailure, DesiredStateAdvanced):
+                                raise
+                            except AgentFailure:
+                                _quarantine(manifest_path)
+                                if retry_policy:
+                                    verified_old = False
+                        else:
+                            try:
+                                if candidate_staged:
+                                    _rollback_previous()
+                                else:
+                                    _quarantine(manifest_path)
+                            except AgentFailure:
+                                _quarantine(manifest_path)
+                            verified_old = False
+                        if not verified_old:
+                            active_generation, active_digest, active_nodes, active_selected = -1, "", [], ""
+                        if not restored_active and report_failure:
+                            _report_failure(
+                                channel,
+                                desired,
+                                exc.code,
+                                True,
+                                nodes=report_nodes,
+                                selected_node=report_selected,
+                            )
+                        if report_failure:
+                            last_check = desired["checkId"]
+                        _write_health(
+                            manifest,
+                            "error" if verified_old else "quarantined",
+                            generation,
+                            exc.code,
+                        )
+                        last_refresh = time.monotonic()
+                        if retry_generation != generation:
+                            retry_generation, retry_count = generation, 0
+                        retry_error = exc.code
+                        retry_count, retry_delay = _retry_schedule(retry_policy, retry_count)
+                        retry_at = time.monotonic() + retry_delay
+                elif check_due and verified_old and active_generation == generation and now >= retry_at:
+                    try:
+                        before = _live_status(manifest, manifest_path)
+                        if before["generation"] != generation:
+                            raise AgentFailure("agent_stale")
+                        if not before["structuralApplied"]:
+                            code = {
+                                "active": "engine_process_failed",
+                                "applying": "apply_not_pending",
+                                "quarantined": "engine_quarantined",
+                                "off": "engine_unexpected_off",
+                            }.get(before["phase"], "engine_structure_mismatch")
+                            raise AgentFailure(code)
+                        before.update({
+                            "selectedNode": active_selected, "nodeCount": len(active_nodes), "nodes": active_nodes,
+                        })
+                        diagnostic_error = ""
+                        if retry_policy:
+                            last_check = desired["checkId"]
+                            live, diagnostic_error = _continuous_diagnostic(channel, desired, manifest, manifest_path, before, retry_policy)
+                        else:
+                            live = _probe_data_plane(channel, desired, manifest, manifest_path, before)
+                        live.update({
+                            "selectedNode": active_selected, "nodeCount": len(active_nodes), "nodes": active_nodes,
+                        })
+                        _report_status(channel, desired, live, error_code=diagnostic_error)
+                        verified_old = True
+                        last_check = desired["checkId"]
+                        retry_generation, retry_count, retry_at, retry_error = -1, 0, 0.0, ""
+                        transient_error = ""
+                        _write_health(manifest, "ready", generation)
+                    except (ChannelAuthenticationFailure, DesiredStateAdvanced):
+                        raise
+                    except AgentFailure as exc:
+                        if retry_policy and (isinstance(exc, TransientTransportFailure) or exc.code in {"engine_busy", "agent_channel_unreachable"}):
+                            raise TransientTransportFailure(exc.code)
+                        if retry_policy:
+                            _quarantine(manifest_path)
+                            verified_old = False
+                            active_generation, active_digest = -1, ""
+                        elif not verified_old:
+                            _quarantine(manifest_path)
+                        _report_failure(channel, desired, exc.code, not verified_old)
+                        _write_health(manifest, "error" if verified_old else "quarantined", generation, exc.code)
+                        if retry_generation != generation:
+                            retry_generation, retry_count = generation, 0
+                        retry_error = exc.code
+                        retry_count, retry_delay = _retry_schedule(retry_policy, retry_count)
+                        retry_at = time.monotonic() + retry_delay
+                time.sleep(POLL_SECONDS)
+                transient_retry_count = 0
+            except ChannelAuthenticationFailure:
+                raise
+            except DesiredStateAdvanced as exc:
+                if _STOP:
+                    break
+                # Only the authenticated stale_probe result reaches this path.
+                # Reload and validate monotonic desired state; never report an
+                # old check as failed after the daemon has advanced it.
+                transient_error = exc.code
+                _write_health(manifest, "error" if verified_old else "quarantined", last_seen, exc.code)
+                _sleep_stoppable(POLL_SECONDS)
+            except TransientTransportFailure as exc:
+                if _STOP:
+                    break
+                transient_error = exc.code
+                transient_retry_count, retry_delay = _retry_schedule(retry_policy, transient_retry_count)
+                _write_health(manifest, "error" if verified_old or retry_policy else "quarantined", last_seen, exc.code)
+                _sleep_stoppable(retry_delay)
+            except AgentFailure as exc:
+                if _STOP and exc.code == "agent_stopping":
+                    break
+                raise
         return 0
     finally:
         channel.close()

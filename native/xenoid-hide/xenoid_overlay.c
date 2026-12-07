@@ -1423,9 +1423,50 @@ static int overlay_cpu_sysfs(void) {
   return 0;
 }
 
+/* This is guest proc presentation only, never a host hardware claim.  The
+ * sidecar is published by the same validated effective-profile transaction. */
+static int load_profile_hardware(char out[32]) {
+  int fd = open(PROFILE_DIR "/build_hardware", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    if (errno != ENOENT) return -1;
+    strcpy(out, "raven"); /* Preserve the pre-template runtime only. */
+    return 0;
+  }
+  struct stat before, after;
+  if (fstat(fd, &before) || !S_ISREG(before.st_mode) || before.st_nlink != 1
+      || before.st_size < 2 || before.st_size >= 32 || (before.st_mode & 0022)
+#ifndef XENOID_MODEL_PROFILE_TESTING
+      || before.st_uid != 0
+#endif
+      ) { close(fd); errno = EINVAL; return -1; }
+  ssize_t count = read(fd, out, 31);
+  int valid = fstat(fd, &after) == 0 && count == before.st_size
+      && before.st_dev == after.st_dev && before.st_ino == after.st_ino
+      && before.st_size == after.st_size && before.st_mtime == after.st_mtime
+      && before.st_ctime == after.st_ctime
+#ifdef __APPLE__
+      && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
+      && before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec
+#else
+      && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec
+      && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec
+#endif
+      ;
+  close(fd);
+  if (!valid || memchr(out, 0, (size_t)count)) { errno = EINVAL; return -1; }
+  out[count] = 0;
+  if (out[count - 1] != '\n') { errno = EINVAL; return -1; }
+  out[--count] = 0;
+  if (strcmp(out, "bluejay") && strcmp(out, "raven")) {
+    errno = EINVAL; return -1;
+  }
+  return 0;
+}
+
 static int overlay_cpuinfo(void) {
   struct cpu_profile_view view;
-  char cpuinfo[8192];
+  char cpuinfo[8192], hardware[32];
+  if (load_profile_hardware(hardware)) return -1;
   size_t used = 0;
   load_cpu_profile(&view);
   int written = snprintf(cpuinfo, sizeof(cpuinfo),
@@ -1447,7 +1488,7 @@ static int overlay_cpuinfo(void) {
     if (written < 0 || (size_t)written >= sizeof(cpuinfo) - used) return -1;
     used += (size_t)written;
   }
-  written = snprintf(cpuinfo + used, sizeof(cpuinfo) - used, "Hardware\t: raven\n");
+  written = snprintf(cpuinfo + used, sizeof(cpuinfo) - used, "Hardware\t: %s\n", hardware);
   if (written < 0 || (size_t)written >= sizeof(cpuinfo) - used) return -1;
   return overlay_text("cpuinfo", "/proc/cpuinfo", cpuinfo);
 }

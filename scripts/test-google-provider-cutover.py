@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 SCHEMA = "dev.xenoid.google-provider-cutover/v1"
 MICROG_RELEASE = "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0"
+MICROG_BLUEJAY_RELEASE = MICROG_RELEASE + "-bluejay"
 MINDTHEGAPPS_RELEASE = "MindTheGapps-13.0.0-arm64-20231025_200931"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -65,8 +66,8 @@ def regular_file(path: Path) -> bool:
 
 
 def production_registry_checks(contract: Contract, gs: Any, config: Any) -> None:
-    contract.require(tuple(gs.registered_releases(selectable_only=True)) == (MICROG_RELEASE,), "registry.selectable-only-production")
-    contract.require(set(gs.registered_releases()) == {MICROG_RELEASE, MINDTHEGAPPS_RELEASE}, "registry.release-inventory")
+    contract.require(tuple(gs.registered_releases(selectable_only=True)) == (MICROG_RELEASE, MICROG_BLUEJAY_RELEASE), "registry.selectable-only-production")
+    contract.require(set(gs.registered_releases()) == {MICROG_RELEASE, MICROG_BLUEJAY_RELEASE, MINDTHEGAPPS_RELEASE}, "registry.release-inventory")
     contract.require(gs.release_availability(MICROG_RELEASE) == "production", "registry.microg-production")
     contract.require(gs.release_availability(MINDTHEGAPPS_RELEASE) == "retired-source", "registry.mtg-retired")
     public = {item.get("release"): item for item in gs.registry_public() if isinstance(item, Mapping)}
@@ -121,7 +122,7 @@ def production_cli_checks(contract: Contract, cli: Any) -> None:
     enable = subparser(google, "enable")
     release = argument(enable, "release")
     contract.require(release.default == MICROG_RELEASE, "cli.enable-default")
-    contract.require(tuple(release.choices or ()) == (MICROG_RELEASE,), "cli.enable-choices")
+    contract.require(tuple(release.choices or ()) == (MICROG_RELEASE, MICROG_BLUEJAY_RELEASE), "cli.enable-choices")
     init = subparser(parser, "init")
     no_google = argument(init, "no_google_services")
     contract.require(
@@ -236,6 +237,7 @@ def production_metadata_checks(contract: Contract, gs: Any) -> None:
     expected_paths = {
         "data/google-services/mindthegapps-13.0.0-arm64-20231025_200931.json",
         "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0.json",
+        "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0-bluejay.json",
     }
     registered = gs.registered_metadata_files()
     contract.require(set(registered) == expected_paths, "metadata.registry-files")
@@ -254,6 +256,7 @@ def production_metadata_checks(contract: Contract, gs: Any) -> None:
             {"schema", "provider", "release", "integrationRevision", "android", "sources", "components", "signaturePolicy", "productPolicy", "runtimeRequirements"},
         ),
     }
+    schemas[MICROG_BLUEJAY_RELEASE] = schemas[MICROG_RELEASE]
     for release, (schema, keys) in schemas.items():
         spec = gs.load_release_spec(ROOT, release)
         raw = spec.metadata_path.read_bytes()
