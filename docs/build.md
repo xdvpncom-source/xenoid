@@ -202,6 +202,26 @@ The result is one `dev.xenoid.artifacts/v1` JSON document with each target in `r
 
 Runtime images do not read these mutable output paths. They consume the `runtimeContext` artifact snapshot and publish by verified content identity. Daemon-only full-image drift may remain deferred on a boot-compatible running image when PackageManager proves the seed contract and nondecreasing update compatibility; base/framework/HAL/Google component/policy/create-spec drift selects a new image and recreate, while any Google identity rotation also requires fresh instance data.
 
+## Optional graphics producer/consumer ABI
+
+Before packaging an extracted graphics payload, run the source/ELF check with
+its actual producer and compiled consumer headers:
+
+```bash
+python3 scripts/check-graphics-linear-abi.py --payload PAYLOAD_DIRECTORY \
+  --producer-header PRODUCER_HEADER --consumer-header CONSUMER_HEADER
+```
+
+The check requires identical ABI1/40-byte headers, the defined neutral producer
+export on every allocator alias, and the matching lookup in both EGL and Vulkan
+consumers. The extracted-payload import validator repeats the ELF check before
+installing source or device state. Individual file hashes alone cannot admit a
+mixed producer/consumer pair. Existing coherent payload bytes remain unchanged.
+The runtime-free resolver regression uses the published producer source and real
+host dynamic loading; it also exercises the retired-name lookup failure. These
+checks do not establish Android Vulkan/WebGL support: live functional acceptance
+with the exact packaged bytes remains required before publication.
+
 ## OTA and release chain
 
 ```bash

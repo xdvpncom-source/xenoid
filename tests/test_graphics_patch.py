@@ -256,9 +256,43 @@ class GraphicsPatchTests(unittest.TestCase):
     def test_arbitrary_payload_validation_is_read_only(self):
         directory = self.extracted_payload()
         inode = self.image.stat().st_ino
-        self.assertEqual(graphics.validate_payload_directory(self.root, directory),
-                         {"ok": True, "selected": True, "patchId": self.patch_id})
+        # This transaction fixture has text payloads; the separate ABI suite
+        # uses real loader/ELF cases. Keep this test about read-only ordering.
+        with patch("xenoid.graphics_abi.validate_payload") as abi_check:
+            self.assertEqual(graphics.validate_payload_directory(self.root, directory),
+                             {"ok": True, "selected": True, "patchId": self.patch_id})
+        abi_check.assert_called_once_with(directory)
         self.assertEqual(self.image.stat().st_ino, inode)
+        self.assertEqual(self.image.read_bytes(), ORIGINAL)
+        self.assertFalse(self.state.exists())
+
+    def test_matching_hashes_do_not_admit_a_non_elf_graphics_pair(self):
+        directory = self.extracted_payload()
+        before = {p.relative_to(directory): p.read_bytes()
+                  for p in directory.rglob("*") if p.is_file()}
+        with self.assertRaisesRegex(graphics.GraphicsPatchError, "graphics_linear_abi_"):
+            graphics.validate_payload_directory(self.root, directory)
+        self.assertEqual(before, {p.relative_to(directory): p.read_bytes()
+                                 for p in directory.rglob("*") if p.is_file()})
+        self.assertEqual(self.image.read_bytes(), ORIGINAL)
+        self.assertFalse(self.state.exists())
+
+    def test_valid_file_hashes_cannot_admit_an_old_consumer_lookup(self):
+        from test_graphics_abi import elf
+        from xenoid import graphics_abi
+
+        directory = self.extracted_payload()
+        for row in self.rows:
+            if row["path"] in (*graphics_abi.PRODUCERS, *graphics_abi.CONSUMERS):
+                name = (graphics_abi.RETIRED_GETTER if row["path"] == graphics_abi.CONSUMERS[-1]
+                        else graphics_abi.GETTER)
+                raw = elf(name)
+                (directory / row["path"]).write_bytes(raw)
+                row.update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))
+        patch_id = hashlib.sha256(graphics.canonical(self.body)).hexdigest()
+        self.descriptor.write_bytes(graphics.canonical({**self.body, "id": patch_id}))
+        with self.assertRaisesRegex(graphics.GraphicsPatchError, "consumer_lookup_mismatch"):
+            graphics.validate_payload_directory(self.root, directory)
         self.assertEqual(self.image.read_bytes(), ORIGINAL)
         self.assertFalse(self.state.exists())
 

@@ -345,6 +345,11 @@ def validate_payload_directory(root: Path, directory: Path) -> dict[str, Any]:
     specification = manifest(root)
     try:
         _validate_payload(directory, specification)
+        from .graphics_abi import GraphicsAbiError, validate_payload
+        try:
+            validate_payload(directory)
+        except GraphicsAbiError as error:
+            raise GraphicsPatchError(str(error)) from None
     except OSError:
         raise GraphicsPatchError("graphics_patch_payload_unavailable") from None
     return {"ok": True, "selected": True, "patchId": specification["id"]}
