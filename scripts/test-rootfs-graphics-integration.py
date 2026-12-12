@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Regression contracts for optional graphics changes outside the Docker image."""
+"""Regression contracts for optional graphics changes outside the Docker image.
+
+Run with PYTHONPATH=src:tests so the original transaction fixtures can import
+their sibling ELF parser fixtures.
+"""
 from __future__ import annotations
 
 import copy
@@ -423,7 +427,7 @@ def recovery_heartbeat_contract(root):
     assert result["ok"] is True and signalled.is_set()
 
 
-def live_contract():
+def live_contract(root):
     from xenoid import graphics, graphics_patch
 
     identity = {"event": "gl_identity", "major": 3, "minor": 2, "vendor": "Mesa",
@@ -438,7 +442,9 @@ def live_contract():
                                              "fence_unsignaled_signaled_reset_reuse_verified": True}}]}
     owned = {"Id": "b" * 64, "Image": contract["IMAGE_ID"],
              "State": {"Running": True, "Pid": 101, "StartedAt": "one"}}
-    manager = SimpleNamespace(context=SimpleNamespace(project_root=ROOT),
+    state_root = root / "live-observer-instance"
+    state_root.mkdir(mode=0o700)
+    manager = SimpleNamespace(context=SimpleNamespace(project_root=ROOT, state_root=state_root),
                               _rootfs_graphics_patch=lambda: {"ok": True},
                               _owned_container_record=lambda: (copy.deepcopy(owned), None))
     calls = []
@@ -450,11 +456,12 @@ def live_contract():
     manager.docker_exec = execute
     descriptor = {"id": PATCH_ID, "files": [{"path": "system/bin/xenoid-graphics-probe"},
                                                {"path": "system/bin/xenoid-vulkan-probe"}]}
-    with patch.object(graphics_patch, "manifest", return_value=descriptor):
+    with patch.object(graphics_patch, "manifest", return_value=descriptor) as selected_manifest:
         result = graphics.RootfsGraphicsOverlay(manager).observe()
         assert result["ok"] is True and result["backend"] == "mesa-rootfs"
         assert result["baseImageId"] == contract["IMAGE_ID"]
         assert all(kwargs["user"] == "2000:2000" for _, kwargs in calls)
+        selected_manifest.assert_called_once_with(ROOT, state_path=state_root / "graphics-patch")
         vk["devices"][0]["command_buffer_fence_readback"]["mismatches"] = 1
         assert graphics.RootfsGraphicsOverlay(manager).observe()["ok"] is False
 
@@ -462,9 +469,11 @@ def live_contract():
 def local_engine_contract(root):
     from xenoid import graphics_patch
 
+    state_root = root / "preflight-instance"
+    state_root.mkdir(mode=0o700)
     manager = SimpleNamespace(
         cfg=SimpleNamespace(docker_context="", graphics_backend="angle"),
-        context=SimpleNamespace(project_root=root, instance_name="phone-1"),
+        context=SimpleNamespace(project_root=root, instance_name="phone-1", state_root=state_root),
         should_use_colima=lambda: False,
     )
     manager.effective_docker_context = lambda: backend.RuntimeManager.effective_docker_context(manager)
@@ -483,6 +492,7 @@ def local_engine_contract(root):
             patch.object(backend.os, "close"), \
             patch.object(graphics_patch, "preflight", return_value={"patchId": PATCH_ID}) as preflight:
         assert backend.RuntimeManager.rootfs_graphics_patch_identity(manager) == PATCH_ID
+        preflight.assert_called_once_with(root, state_path=state_root / "graphics-patch")
         assert execute.call_args.args[0][:3] == ["docker", "--context", "default"]
         environment = execute.call_args.kwargs["env"]
         assert "DOCKER_HOST" not in environment and environment["DOCKER_CONTEXT"] == "default"
@@ -621,7 +631,7 @@ def main():
         disabled_contract(root)
         compatible_image_contract(root)
         preserve_image_contract(root)
-    live_contract()
+        live_contract(root)
     print(json.dumps({"ok": True, "checks": ["legacy-plan-unchanged", "patch-plan-pinned", "same-image",
                                                "storage-before-start", "fresh-guard-before-patch-backup",
                                                "guard-and-patch-failure-block-start", "running-patch-verify-only",

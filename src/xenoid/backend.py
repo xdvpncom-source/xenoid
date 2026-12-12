@@ -5708,7 +5708,8 @@ cat >/dev/null
             os.close(descriptor)
         except OSError:
             raise graphics_patch.GraphicsPatchError("graphics_patch_udmabuf_unavailable") from None
-        return str(graphics_patch.preflight(self.context.project_root)["patchId"])
+        return str(graphics_patch.preflight(
+            self.context.project_root, state_path=self.context.state_root / "graphics-patch")["patchId"])
 
     def rootfs_graphics_image_selection(
         self,
@@ -5744,7 +5745,8 @@ cat >/dev/null
                 seed = pending.get("bootSeedTarget") or {} if isinstance(pending, Mapping) else {}
                 if (
                     not isinstance(plan, Mapping)
-                    or plan.get("rootfsGraphicsPatchId") != graphics_patch.manifest(self.context.project_root)["id"]
+                    or plan.get("rootfsGraphicsPatchId") != graphics_patch.manifest(
+                        self.context.project_root, state_path=self.context.state_root / "graphics-patch")["id"]
                     or pending.get("regenerationTransactionId") is not None
                     or (seed.get("dataUuid") or pending.get("observedDataUuid")) != state["filesystemUuid"]
                     or (seed.get("rootfsUuid") or pending.get("observedRootfsUuid")) != state["rootfsFilesystemUuid"]
@@ -6210,6 +6212,13 @@ cat >/dev/null
             if patch.get("ok") is not True:
                 return patch
         if not running:
+            # Declared optional filesystem components share this exact original
+            # post-G/pre-start owner, including seed/final up and SDK regeneration.
+            from .functional_prestart import before_start
+            components = before_start(self, container_id)
+            result["functionalComponents"] = components
+            if components.get("ok") is not True:
+                return {**result, "ok": False, "error": "functional_components_not_ready"}
             quarantine = self.proxy_bootstrap_quarantine()
             result["proxyQuarantine"] = quarantine
             if quarantine.get("ok") is not True:

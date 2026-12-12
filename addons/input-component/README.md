@@ -1,0 +1,13 @@
+# Optional input component source
+
+This add-only source package uses the existing ArtifactBuilder with an explicit one-target catalog. It does not edit the core catalog/CLI, Source113 paths/manifest, SDK family loader/pointer, canonical input C/artifact/client, graphics receipt or default release.
+
+From an authorized source checkout, run `python3 addons/input-component/build.py` (or `--force`). Builds do not contact a device or install anything. The unchanged ArtifactBuilder owns declared source/tool identities, locks, immutable objects, deterministic force checks and validated snapshots. Consumers use `builder().snapshot(('inputAddon',))`, never loose files. This is separate from the installed Source113 bundle and is not copied into that bundle or mislabeled as its family. Installation/qualification of an external component remains a separate authorized operation.
+
+All six regenerable outputs belong to the already-ignored `.xenoid/cache/input-component/out/`: server, feature XML, base/patched source copies, exact patch and reference build manifest. Only the server and XML are runtime component files. No `.gitignore` or core source change is required. The optional target never enters the core `ALL_TARGETS`, runtimeContext/liveDeploy or release closure.
+
+Exact base source a4314442 plus functional patch7013abf0 reconstructs deaddcc6 in invocation-private temporary storage. NDK27.2.12479018 / aarch64-linux-android21 and fixed flags must reproduce optional server27e1c17c (42136 bytes); different output fails. Exact ELF bytes are retained. The official unchanged client/socket/daemon path remains. Feature XML e971e995 advertises the implemented multitouch/distinct/jazzhand contract; it does not add physical hardware.
+
+`reference-build.json` is byte-exact f785d742 reference provenance with runtimeTested=false. Its compiler-version digest describes that reference build, including the installation text; it is not copied as a claimed current measurement. ArtifactBuilder records the actual invocation's tool identity, and the bounded recipe result reports only its digest. No private paths or raw compiler version text are distributed.
+
+`python3 addons/input-component/test_input.py` runs nine runtime-free production-C regressions with ASan/UBSan, real socket EOF and the actual unchanged client. They prove bounded parser/contact/cancellation/client behavior, not Android MotionEvent, device lifecycle, app compatibility or live qualification. Those require separate acceptance with the exact deployed files. This source package makes no live success claim and contains no device captures, identifiers, private endpoints or runtime state.

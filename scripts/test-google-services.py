@@ -474,26 +474,12 @@ def test_automatic_asset_acquisition_flow() -> None:
             destination.write_bytes(b"downloaded")
             destination.chmod(0o600)
 
-        with (
-            mock.patch.object(
-                gs,
-                "_asset_set_ready",
-                side_effect=(False, False, False, False),
-            ),
-            mock.patch.object(
-                gs,
-                "load_release_spec",
-                return_value=source_spec,
-            ),
-            mock.patch.object(
-                gs,
-                "_download_pinned_asset",
-                side_effect=fake_download,
-            ) as download,
-            mock.patch.object(gs, "import_mindthegapps") as import_mtg,
-            mock.patch.object(gs, "import_microg") as import_microg,
-            mock.patch.object(gs, "quick_validate_assets"),
-        ):
+        with mock.patch.object(gs, '_asset_set_ready', side_effect=(False, False, False, False)), \
+             mock.patch.object(gs, 'load_release_spec', return_value=source_spec), \
+             mock.patch.object(gs, '_download_pinned_asset', side_effect=fake_download) as download, \
+             mock.patch.object(gs, 'import_mindthegapps') as import_mtg, \
+             mock.patch.object(gs, 'import_microg') as import_microg, \
+             mock.patch.object(gs, 'quick_validate_assets'):
             result = gs.ensure_google_services_assets(root, spec)
 
         assert result["ok"] is True

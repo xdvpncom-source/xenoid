@@ -1,0 +1,27 @@
+{
+  "addonOnly": true,
+  "baseSourceSha256": "a4314442f39a59e2c9fd5eaac13b2aae0f09da330e5697ab4459c533d47892f2",
+  "binary": {
+    "bytes": 42136,
+    "file": "xenoid-input",
+    "sha256": "27e1c17c9a6d321bee061c6320b7de4e9e7824041f4755dc6c84ffc563a80ea5"
+  },
+  "canonicalRuntimeInputsChanged": false,
+  "compilerVersionSha256": "d7e51b4a9839df56ee591542f2c467903a77f6811598992e7fd619a80139394e",
+  "flags": [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-fstack-protector-strong",
+    "-D_FORTIFY_SOURCE=2"
+  ],
+  "matchesReviewedCandidate": true,
+  "ndkVersion": "27.2.12479018",
+  "patchSha256": "7013abf0659e8939a4575ec5cd0535ae77908a6aac9dc10f995f31b5812ae2aa",
+  "patchedSourceSha256": "deaddcc61cb90196f4408ce6f51290fbc7bd3f763c27d6a9f7d57c73d94d0bcb",
+  "runtimeTested": false,
+  "schema": "dev.xenoid.input-addon-build/v1",
+  "target": "aarch64-linux-android21"
+}

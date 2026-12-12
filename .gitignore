@@ -34,6 +34,7 @@ native/xenoid-profile/xenoid-profile
 native/xenoid-profile/xenoid-profile-x86_64
 native/xenoid-netctl/xenoid-netctl
 native/xenoid-netctl/xenoid-netctl-x86_64
+native/xenoid-proxy-sandbox/xenoid-proxy-sandbox
 native/xenoid-ril/xenoid-ril-profile-test
 native/xenoid-radio-config/android.hardware.radio.config-service.xenoid
 native/xenoid-keymint/xenoid-keymint

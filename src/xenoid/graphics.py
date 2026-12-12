@@ -38,7 +38,9 @@ class RootfsGraphicsOverlay:
         proof = self.manager._rootfs_graphics_patch()
         if proof.get("ok") is not True:
             return proof
-        descriptor = graphics_patch.manifest(self.manager.context.project_root)
+        descriptor = graphics_patch.manifest(
+            self.manager.context.project_root,
+            state_path=self.manager.context.state_root / "graphics-patch")
         paths = {item["path"] for item in descriptor["files"]}
         required = {"system/bin/xenoid-graphics-probe", "system/bin/xenoid-vulkan-probe"}
         if not required <= paths:

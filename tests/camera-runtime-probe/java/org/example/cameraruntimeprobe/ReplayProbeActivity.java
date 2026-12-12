@@ -34,6 +34,7 @@ public final class ReplayProbeActivity extends Activity {
     private HandlerThread callbacks;
     private Handler handler;
     private LoopCollectionEvidence loopCollectionEvidence;
+    private SourceIndexReopenPlan reopenCollectionEvidence;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -121,6 +122,7 @@ public final class ReplayProbeActivity extends Activity {
             }
         }
         appendLoopCollectionTelemetry(report);
+        appendReopenCollectionTelemetry(report);
         ProbeIo.write(this, "replay.json", report);
         runOnUiThread(() -> {
             callbacks.quitSafely();
@@ -228,7 +230,8 @@ public final class ReplayProbeActivity extends Activity {
                 waitForAvailable(manager, id);
                 CameraSupport.Frame[] reopenedCapture = captureReopened(
                         manager, id, sensorOrientation,
-                        sensorPhaseNs(firstFrame.timestamp, warmup.timestamp, periodNs), periodNs);
+                        referencePresentationUs, metadata.durationUs,
+                        firstFrame.timestamp, warmup.timestamp);
                 CameraSupport.Frame reopened = reopenedCapture[1];
                 for (int index = 0; index < early.length; ++index) {
                     double delta = referenceDeltaAtSensorPhase(reference, early[index],
@@ -725,7 +728,8 @@ public final class ReplayProbeActivity extends Activity {
     }
 
     private CameraSupport.Frame[] captureReopened(CameraManager manager, String id,
-            Integer sensorOrientation, long phaseNs, long periodNs) throws Exception {
+            Integer sensorOrientation, long[] pointsUs, long durationUs,
+            long originalSensorNs, long originalEpochNs) throws Exception {
         CameraDevice device = CameraSupport.open(manager, id, handler);
         try (CameraSupport.FrameReader reader = new CameraSupport.FrameReader(
                 320, 240, ImageFormat.YUV_420_888, 4, handler)) {
@@ -735,16 +739,116 @@ public final class ReplayProbeActivity extends Activity {
                 CaptureRequest.Builder builder =
                         recordRequest(device, reader, sensorOrientation);
                 CameraSupport.Frame warmup = captureFrame(session, builder, reader);
-                long deadlineNs = nextPhaseDeadlineNs(warmup.timestamp, phaseNs,
-                        periodNs, SystemClock.elapsedRealtimeNanos());
-                sleepUntilSensorTimestamp(deadlineNs);
+                SourceIndexReopenPlan plan = new SourceIndexReopenPlan(pointsUs,
+                        durationUs, originalSensorNs, originalEpochNs, warmup.timestamp,
+                        SystemClock.elapsedRealtimeNanos());
+                reopenCollectionEvidence = plan;
+                sleepUntilSensorTimestamp(plan.captureAtNs);
+                plan.beforeCapture(SystemClock.elapsedRealtimeNanos());
                 CameraSupport.Frame frame = captureFrame(session, builder, reader);
+                plan.observe(frame.timestamp, SystemClock.elapsedRealtimeNanos());
                 return new CameraSupport.Frame[] {warmup, frame};
             } finally {
                 session.close();
             }
         } finally {
             device.close();
+        }
+    }
+
+    // First eligible fixed midpoint, exactly one candidate, source PTS only.
+    static final class SourceIndexReopenPlan {
+        final long[] pointsUs;
+        final long durationUs, epochNs, periodNs, plannedAtNs;
+        final long targetCycle, windowStartNs, windowEndNs, captureAtNs;
+        final int targetIndex;
+        long beforeCaptureNs, sensorNs, receivedNs;
+        int candidateCount, failureCode;
+        boolean accepted;
+
+        SourceIndexReopenPlan(long[] points, long duration, long originalSensor,
+                long originalEpoch, long epoch, long now) {
+            if (epoch < 0L || now < epoch) throw fail(1);
+            targetIndex = referenceFrameIndexAtSensorPhase(points, duration,
+                    originalSensor, originalEpoch);
+            pointsUs = points.clone();
+            durationUs = duration;
+            epochNs = epoch;
+            periodNs = Math.multiplyExact(duration, 1000L);
+            plannedAtNs = now;
+            long lower = targetIndex == 0 ? 0L : points[targetIndex];
+            long upper = targetIndex + 1 == points.length
+                    ? duration : points[targetIndex + 1];
+            long lowerNs = Math.multiplyExact(lower, 1000L);
+            long upperNs = Math.multiplyExact(upper, 1000L);
+            if (upperNs <= lowerNs) throw fail(1);
+            long middle = Math.addExact(lowerNs, (upperNs - lowerNs) / 2L);
+            long cycle = sourceCycleCount(now, epoch, periodNs);
+            long base = Math.addExact(epoch, Math.multiplyExact(cycle, periodNs));
+            if (Math.addExact(base, middle) < now) {
+                cycle = Math.addExact(cycle, 1L);
+                base = Math.addExact(epoch, Math.multiplyExact(cycle, periodNs));
+            }
+            targetCycle = cycle;
+            windowStartNs = Math.addExact(base, lowerNs);
+            windowEndNs = Math.addExact(base, upperNs);
+            captureAtNs = Math.addExact(base, middle);
+        }
+
+        IllegalStateException fail(int code) {
+            failureCode = code;
+            return new IllegalStateException("source-index reopen collection failure " + code);
+        }
+
+        void beforeCapture(long now) {
+            beforeCaptureNs = now;
+            if (candidateCount != 0 || accepted) throw fail(7);
+            if (now < captureAtNs) throw fail(3);
+            if (now >= windowEndNs) throw fail(2);
+        }
+
+        void observe(long sensor, long received) {
+            if (candidateCount != 0 || accepted) throw fail(7);
+            ++candidateCount;
+            sensorNs = sensor;
+            receivedNs = received;
+            if (sensor < epochNs || received < sensor) throw fail(4);
+            if (sourceCycleCount(sensor, epochNs, periodNs) != targetCycle) throw fail(5);
+            int actual = referenceFrameIndexAtSensorPhase(pointsUs, durationUs, sensor, epochNs);
+            if (actual != targetIndex || sensor < windowStartNs || sensor >= windowEndNs) throw fail(6);
+            accepted = true;
+        }
+    }
+
+    private void appendReopenCollectionTelemetry(JSONObject report) {
+        SourceIndexReopenPlan p = reopenCollectionEvidence;
+        if (p == null) return;
+        try {
+            JSONObject out = new JSONObject();
+            out.put("versionCount", 1);
+            out.put("sourceIndexOnlyFirstMatch", true);
+            out.put("fixedWindowMidpointSelection", true);
+            out.put("firstEligibleMidpointCycle", true);
+            out.put("pixelSelectionPerformed", false);
+            out.put("extraCycleRetryAllowed", false);
+            out.put("maximumCandidateCount", 1);
+            out.put("candidateCount", p.candidateCount);
+            out.put("accepted", p.accepted);
+            out.put("failureCodeCount", p.failureCode);
+            out.put("targetSourceIndexCount", p.targetIndex);
+            out.put("targetCycleCount", p.targetCycle);
+            out.put("sourceDurationMicroseconds", p.durationUs);
+            out.put("epochSensorTimestampNanoseconds", p.epochNs);
+            out.put("plannedAtNanoseconds", p.plannedAtNs);
+            out.put("windowStartNanoseconds", p.windowStartNs);
+            out.put("windowEndNanoseconds", p.windowEndNs);
+            out.put("captureAtNanoseconds", p.captureAtNs);
+            out.put("beforeCaptureNanoseconds", p.beforeCaptureNs);
+            out.put("sensorTimestampNanoseconds", p.sensorNs);
+            out.put("receivedNanoseconds", p.receivedNs);
+            report.put("reopenCollection", out);
+        } catch (Exception ignored) {
+            // Observation cannot convert a failed acquisition to success.
         }
     }
 
