@@ -15,7 +15,7 @@ import sys
 OWNER_PINS = {
     "src/xenoid/config.py": "875f68f7bc8a5f1a6b0c41c85dd88d2f9a12fe59aa32fd538f18a7303bd19137",
     "src/xenoid/google_services.py": "e9f1e8492024c990b8d690c162bcb508a2d4ad1096fa30a8a78c58350e61eaa6",
-    "src/xenoid/backend.py": "2e5b7fa761687becbc23358334263c9a6ad6c78d95c20f644e5ada3180aa9d9d",
+    "src/xenoid/backend.py": "3f9947a6626a2e84a8f4638776c851c3dce5763fcfa3a629f8234edf1ee53483",
     "src/xenoid/cli.py": "28cf8e0d1fff7e25578da06188e95a29920700c2655292801b65434b6c766efb",
 }
 PROBE_SCHEMA = "dev.xenoid.google-services-probe/v2"
