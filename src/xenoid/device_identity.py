@@ -1234,6 +1234,229 @@ def _converge_initial_runtime(runtime, client, stable, profile):
     return {"ok": True}
 
 
+_BOOT_PROPERTIES = ("ro.serialno", "ro.boot.serialno", "net.hostname")
+_BOOT_LEAVES = ("serial", "hostname", "effective.json")
+# The type listing distinguishes an absent key from a defined empty one.
+# Fixed paths only. Neither commands nor returned diagnostics contain values.
+_BOOT_INSPECT = r"""
+set -eu
+PATH=/system/bin
+d=/data/local/tmp/xenoid-profile
+[ -d "$d" ] && [ ! -L "$d" ] || exit 1
+cd "$d"
+case "$(stat -c '%u:%g:%a' .)" in 0:0:700|0:0:755) ;; *) exit 1 ;; esac
+for f in serial hostname effective.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+    meta=$(stat -c '%u:%g:%a:%h' "$f")
+    case "$f:$meta" in serial:0:0:644:1|*:0:0:600:1) ;; *) exit 1 ;; esac
+    [ "$(stat -c %s "$f")" -le 262144 ]
+done
+present() {
+    rows=$(printf '%s\n' "$types" | grep -F "[$1]" || [ "$?" = 1 ]) || exit 1
+    case "$rows" in
+      "") return 1 ;;
+      *'
+'*) exit 1 ;;
+      "[$1]: ["?*"]") return 0 ;;
+      *) exit 1 ;;
+    esac
+}
+snapshot() {
+    types=$(getprop -T)
+    present sys.boot_completed
+}
+snapshot
+"""
+_BOOT_READ = _BOOT_INSPECT + r"""
+printf 'staged-boot/1\n'
+for k in ro.serialno ro.boot.serialno net.hostname; do
+    if present "$k"; then printf '1'; else printf '0'; fi
+    getprop "$k"
+done
+for f in serial hostname effective.json; do
+    stat -c '%d:%i:%u:%g:%a:%h:%s:%Y:%Z' "$f"
+done
+cat serial hostname effective.json
+printf '\nend'
+"""
+
+
+def _boot_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate staged field")
+    return result
+
+
+def _read_staged_boot(runtime, serial, timeout):
+    result = runtime.docker_exec(["/system/bin/sh", "-c", _BOOT_READ], user="0:0", timeout=timeout)
+    if result.get("ok") is not True or result.get("stderr"):
+        raise ValueError("boot observation failed")
+    text = result["stdout"]
+    if (len(text.encode()) >= 65536 or not text.startswith("staged-boot/1\n")
+            or not text.endswith("\nend")):
+        raise ValueError("unframed boot observation")
+    *rows, body = text[len("staged-boot/1\n"):-4].split("\n", 6)
+    if len(rows) != 6:
+        raise ValueError("incomplete boot observation")
+    raw = body.encode("utf-8")
+    leaves = {}
+    for key, meta in zip(_BOOT_LEAVES, rows[3:]):
+        fields = meta.split(":")
+        if (len(fields) != 9 or not all(re.fullmatch(r"[0-9]+", v) for v in fields)
+                or fields[2:4] != ["0", "0"] or fields[5] != "1"
+                or fields[4] != "600" and (key != "serial" or fields[4] != "644")):
+            raise ValueError("invalid staged metadata")
+        size = int(fields[6])
+        if not 0 < size <= min(len(raw), 262144):
+            raise ValueError("invalid staged length")
+        leaves[key], raw = raw[:size], raw[size:]
+    hostname = leaves["hostname"].decode("ascii").removesuffix("\n")
+    if (raw or not _SERIAL.fullmatch(serial)
+            or leaves["serial"].decode("ascii") not in (serial, serial + "\n")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", hostname)):
+        raise ValueError("invalid staged value")
+    profile = json.loads(leaves["effective.json"], object_pairs_hook=_boot_fields)
+    if (any(profile[group]["serial"] != serial for group in ("ids", "usb"))
+            or any(section.get(k, hostname) != hostname for section in (profile, profile.get("network", {}))
+                   for k in ("hostname", "net.hostname"))):
+        raise ValueError("staged profile conflict")
+    missing = []
+    for key, value, row in zip(_BOOT_PROPERTIES, (serial, serial, hostname), rows[:3]):
+        if row == "0":
+            missing.append(key)
+        elif row != "1" + value:
+            raise ValueError("conflicting property")
+    hashes = tuple(hashlib.sha256(leaves[key]).hexdigest() for key in _BOOT_LEAVES)
+    return (rows[3:], hashes), missing
+
+
+def _boot_restore_command(hashes, missing):
+    # Revalidate every source and every property before the first write.
+    # A partial platform refusal is a failure, never an excuse to override.
+    if (len(hashes) != 3 or not all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
+            or not missing or missing != [k for k in _BOOT_PROPERTIES if k in missing]):
+        raise ValueError("invalid boot selection")
+    checks = "".join(
+        '    sum=$(sha256sum ' + name + '); [ "${sum%% *}" = "' + digest + '" ]\n'
+        for name, digest in zip(_BOOT_LEAVES, hashes)
+    )
+    return _BOOT_INSPECT + 'check_stage() {\n' + checks + '}\n' + (
+        'pending=" ' + " ".join(missing) + ' "\n'
+    ) + r"""
+[ "$(getprop sys.boot_completed)" = 1 ]
+check_stage
+serial=$(cat serial)
+host=$(cat hostname)
+check_stage
+for k in ro.serialno ro.boot.serialno net.hostname; do
+    v=$serial
+    if [ "$k" = net.hostname ]; then v=$host; fi
+    now=$(getprop "$k")
+    if present "$k"; then
+        [ "$now" = "$v" ]
+    else
+        [ -z "$now" ]
+        case "$pending" in *" $k "*) ;; *) exit 1 ;; esac
+    fi
+done
+for k in $pending; do
+    v=$serial
+    if [ "$k" = net.hostname ]; then v=$host; fi
+    snapshot
+    if ! present "$k"; then
+        now=$(getprop "$k")
+        [ -z "$now" ]
+        check_stage
+        /system/bin/setprop "$k" "$v"
+    fi
+    [ "$(getprop "$k")" = "$v" ]
+done
+printf boot-restored
+"""
+
+
+def _staged_boot(runtime, *, restore, timeout):
+    from .operation_lock import operation_lock_is_held
+    from .util import bounded_timeout
+
+    profile = getattr(getattr(runtime, "cfg", None), "cold_profile", None)
+    skip = {"ok": True, "skipped": True, "changed": False}
+    if not profile or profile.get("build", {}).get("device") != "bluejay":
+        return {**skip, "reason": "not_configured"}
+    context = runtime.context
+    deadline = time.monotonic() + min(bounded_timeout(timeout), 45.0)
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if not seconds > 0:
+            raise TimeoutError
+        return seconds
+
+    def pending():
+        return any(os.path.lexists(context.state_root / name)
+                   for name in (REGENERATE_FILENAME, *_LEGACY_JOURNAL_MARKERS))
+
+    def boot():
+        c, _ = runtime._owned_container_record(timeout=min(8, remaining()))
+        remaining()
+        if not c or not c["State"]["Running"] or c["State"]["Paused"] or not c["State"]["StartedAt"]:
+            raise ValueError("unavailable boot")
+        return container_epoch(c["Id"]), c["State"]["StartedAt"]
+
+    attempted = False
+    try:
+        if pending():
+            return {**skip, "reason": "regeneration_pending"}
+        store = DeviceIdentityStore(context)
+        state = store.load()
+        if not state or not state["active"] or state["pending"] or state.get("pendingStable"):
+            return {**skip, "reason": "identity_owner_pending"}
+        initial = boot()
+        if initial[0] != state["active"]["containerEpoch"]:
+            return {**skip, "reason": "new_container"}
+        serial = state["stable"]["serial"]
+        before, missing = _read_staged_boot(runtime, serial, min(15, remaining()))
+        if pending() or store.load() != state or boot() != initial:
+            raise ValueError("boot changed")
+        if not missing:
+            return {"ok": True, "changed": False, "missingCount": 0}
+        if not restore:
+            return {"ok": False, "error": "boot_properties_missing", "missingCount": len(missing)}
+        if not operation_lock_is_held(context.instance_id):
+            return {"ok": False, "error": "boot_properties_lock_required"}
+        command = _boot_restore_command(before[1], missing)
+        if remaining() < 25 or len(command.encode()) > 3800:
+            return {"ok": False, "error": "boot_properties_budget"}
+        client = runtime.daemon_client(timeout=25)
+        attempted = True
+        try:
+            result = client.root_exec(command)
+        finally:
+            client._clear_token()
+        if (result.get("ok") is not True or type(result.get("exit")) is not int
+                or result.get("exit") != 0 or result.get("stdout") != "boot-restored"
+                or result.get("errorCode") or result.get("error")):
+            return {"ok": False, "error": "boot_properties_write_unconfirmed"}
+        after, absent = _read_staged_boot(runtime, serial, min(15, remaining()))
+        if absent or before != after or pending() or store.load() != state or boot() != initial:
+            return {"ok": False, "error": "boot_properties_readback_failed"}
+        return {"ok": True, "changed": True, "missingCount": 0}
+    except Exception:
+        return {"ok": False, "error": ("boot_properties_write_unconfirmed" if attempted
+                                       else "boot_properties_unverified")}
+
+
+def staged_boot_status(runtime, *, timeout=30.0):
+    """Observe existing state and live properties without starting any component."""
+    return _staged_boot(runtime, restore=False, timeout=timeout)
+
+
+def restore_staged_boot(runtime, *, timeout=45.0):
+    """Reconcile absent settings on the same owned container under its lifecycle lock."""
+    return _staged_boot(runtime, restore=True, timeout=timeout)
+
+
 def _converge_staged_hostname(runtime, client):
     """Republish this instance's existing hostname; never allocate an identity."""
     command = ("set -eu; p=/data/local/tmp/xenoid-profile/hostname; "

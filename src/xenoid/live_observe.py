@@ -532,6 +532,17 @@ class LiveAcceptance:
             checks.add("coldProfile", profile.get("ok") is True, profile_failure)
             identity_ok = identity_ok and profile.get("ok") is True
         checks.add("identity", identity_ok, "identity_not_converged")
+        if running is True and callable(getattr(manager, "staged_boot_status", None)):
+            boot_properties = self._optional_call(manager, "staged_boot_status", budget)
+            boot_properties_ready = boot_properties.get("ok") is True and (
+                boot_properties.get("skipped") is not True
+                or boot_properties.get("reason") in {"not_configured", "regeneration_pending"}
+            )
+            checks.add(
+                "bootProperties",
+                boot_properties_ready,
+                "staged_boot_properties_not_ready",
+            )
 
         adb_value = _at(snapshot, "adb", "androidBoot", "runtime.adb")
         adb = adb_value if isinstance(adb_value, Mapping) else {}

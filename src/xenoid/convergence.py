@@ -586,6 +586,8 @@ def recommended_action(plan: ConvergencePlan, *, resumed: bool = False) -> str:
         return "image-required"
     if plan.daemon_action == "install":
         return "daemon-only"
+    if plan.daemon_action == "reconcile":
+        return "helper-only"
     if plan.deploy_components and any(
         action == "deploy" for action in plan.deploy_components.values()
     ):
@@ -1212,6 +1214,14 @@ class ConvergencePlanner:
             daemon_action = "inspect"
         else:
             raise ConvergenceError("convergence_observation_invalid")
+        control_plane = observation.get("controlPlane")
+        if (
+            runtime_state == "running"
+            and daemon_action == "reuse"
+            and isinstance(control_plane, Mapping)
+            and control_plane.get("bootPropertiesReady") is False
+        ):
+            daemon_action = "reconcile"
         # The boot digest replaces only the compatible daemon APK bytes with
         # its verified seed contract. That same compatibility must survive a
         # cold start: deploy/verify the daemon after starting the owned runtime,
@@ -2273,13 +2283,18 @@ class ConvergenceExecutor:
                 completed.add("components_deployed")
                 self._verify_after_phase(journal_state, skip_build=True)
 
+        control_plane = initial_observation.get("controlPlane")
+        boot_properties_missing = (
+            isinstance(control_plane, Mapping)
+            and control_plane.get("bootPropertiesReady") is False
+        )
         control_required = (
             plan.runtime_action != "reuse"
             or final_actions["daemon"] in {"install", "reconcile"}
             or deploy_required
+            or boot_properties_missing
         )
-        control_plane = initial_observation.get("controlPlane")
-        control_stale = runtime_started_again or (
+        control_stale = runtime_started_again or boot_properties_missing or (
             plan.runtime_action in {"start", "restart"}
             and isinstance(control_plane, Mapping)
             and control_plane.get("ready") is False

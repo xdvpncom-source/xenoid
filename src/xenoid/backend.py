@@ -56,6 +56,8 @@ from .device_identity import (
     public_identity_state,
     stable_identity_digest,
     materialize_profile,
+    restore_staged_boot,
+    staged_boot_status,
 )
 from .google_services import (
     GOOGLE_LABEL_DATA_COMPAT,
@@ -6985,6 +6987,14 @@ cat >/dev/null
             return {"ok": False, "initialized": False}
         return {"ok": True, **public_identity_state(state)}
 
+    def staged_boot_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
+        """Observe saved boot properties without replaying or generating values."""
+        return staged_boot_status(self, timeout=timeout)
+
+    def restore_staged_boot(self, *, timeout: float = 45.0) -> dict[str, Any]:
+        """Replay this instance's saved properties after authenticated bootstrap."""
+        return restore_staged_boot(self, timeout=timeout)
+
     def cold_profile_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
         """Observe the selected profile contract; never repair or launch code."""
         selected = normalize_cold_profile(getattr(self.cfg, "cold_profile", None))
@@ -8319,6 +8329,11 @@ cat >/dev/null
             "instanceId": self.context.instance_id,
             "controlPlane": {
                 "ready": control_plane_ready,
+                "bootPropertiesReady": (
+                    self.staged_boot_status().get("ok") is True
+                    if state == "running"
+                    else False
+                ),
                 "androidTun": android_tun,
                 "observedStartedAt": started_at,
                 "recordedStartedAt": (
@@ -13022,7 +13037,8 @@ cat >/dev/null
         """Run bounded bootstrap and restore the UUID-bound storage sentinel."""
         result = self.reconcile_bootstrap()
         if (
-            result.get("transportReady") is not True
+            result.get("ok") is not True
+            or result.get("transportReady") is not True
             or result.get("controlReady") is not True
         ):
             return result
@@ -13042,9 +13058,18 @@ cat >/dev/null
                 "ok": False,
                 "error": "storage_sentinel_unverified",
             }
+        boot_properties = self.restore_staged_boot()
+        if boot_properties.get("ok") is not True:
+            return {
+                **result,
+                "ok": False,
+                "error": boot_properties.get("error", "staged_boot_restore_failed"),
+                "bootProperties": boot_properties,
+            }
         return {
             **result,
             "storageSentinel": {"verified": True},
+            "bootProperties": boot_properties,
         }
 
     def reconcile_identity(
